@@ -1,0 +1,65 @@
+# src/config.py
+from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic import BaseModel, Field
+from pathlib import Path
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
+
+class QdrantConfig(BaseModel):
+    """Database connection and schema settings."""
+    collection_name: str = "paper_chunks"
+    path: Path = PROJECT_ROOT / ".qdrant_storage"  # Local persistent storage path
+
+    # location: str = ":memory:"
+    # --- QDRANT CONNECTION OPTIONS REFERENCE ---
+    # 1. In-Memory (Ephemeral, fast for testing/Notebooks, data wipes on exit):
+    #    location = ":memory:"
+    #
+    # 2. Local Persistent Storage (No Docker, writes to a local directory):
+    #    - Note: Pass this string to QdrantClient(path=...) instead of location=...*
+    #    path = "./qdrant_storage"
+    #
+    # 3. Local Docker Container (Standard for development):
+    #    location = "http://localhost:6333"
+    #
+    # 4. Qdrant Cloud Cluster (Production cloud instance):
+    #    location = "https://your-cluster-id.cloud.qdrant.io:6333"
+    # -------------------------------------------
+    
+class RAGConfig(BaseModel):
+    # Chunk size settings
+    chunk_size_low: int = 1200
+    chunk_size_high: int = 1500
+    chunk_hard_cap_limit: int = 2000
+
+    # Embedding model identifiers and dimensions
+    dense_model_name: str = "gemini-embedding-001"
+    dense_dim: int = 768
+    sparse_model_name: str = "Qdrant/bm25"
+
+    # Algorithm tuning parameters
+    rrf_dense_weight: float = 0.6
+    rrf_sparse_weight: float = 0.4
+    dense_top_k: int = 5
+    sparse_top_k: int = 5
+
+class AppSettings(BaseSettings):
+    """
+    The root configuration object. 
+    It automatically reads from environment variables or a .env file.
+    """
+    # Keys
+    gemini_api_key: str = Field(..., env="GEMINI_API_KEY")
+    
+    # Sub-configs
+    db: QdrantConfig = QdrantConfig()
+    rag_config: RAGConfig = RAGConfig()
+
+    # Tells Pydantic to look for a .env file in the root directory
+    model_config = SettingsConfigDict(
+        env_file=".env", 
+        env_file_encoding="utf-8", 
+        extra="ignore"
+    )
+
+settings = AppSettings()
