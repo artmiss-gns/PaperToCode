@@ -1,9 +1,22 @@
 import httpx
 import re
+from pathlib import Path
 
-def fetch_paper(arxiv_id: str) -> None:
-    url = f'https://markxiv.org/abs/{arxiv_id}'
+PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent if '__file__' in locals() else Path(".").resolve()
+SAVE_DIR = PROJECT_ROOT / ".papers"
+
+def fetch_paper(arxiv_id: str) -> Path | None:
+    # Ensure the target directory exists safely
+    SAVE_DIR.mkdir(parents=True, exist_ok=True)
     
+    url = f'https://markxiv.org/abs/{arxiv_id}'
+    output_path = SAVE_DIR / 'raw' / f'{arxiv_id}.md'
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+
+    if output_path.exists():
+        print(f'Paper {arxiv_id} already exists at: {output_path.relative_to(PROJECT_ROOT)}')
+        return output_path
+        
     headers = {
         'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
         'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8',
@@ -14,24 +27,39 @@ def fetch_paper(arxiv_id: str) -> None:
         try:
             response = client.get(url)
             if response.status_code == 200:
-                with open(f'{arxiv_id}.md', 'w', encoding='utf-8') as f:
+                with open(output_path, 'w+', encoding='utf-8') as f:
                     f.write(response.text)
-                print(f'Paper {arxiv_id} fetched successfully.')
+                print(f'Paper {arxiv_id} fetched successfully at: {output_path.relative_to(PROJECT_ROOT)}')
+                return output_path
             else:
                 print(f'Server replied with status: {response.status_code}')
         except httpx.HTTPError as exc:
             print(f"Network error: {exc}")
+    return None
 
-# cleaning the md file
-def strip_latex_comments(arxiv_id: str) -> None:
-    with open(f'{arxiv_id}.md', 'r', encoding='utf-8') as f:
-        formula_text = f.read()
+def strip_latex_comments(arxiv_id: str) -> Path | None:
+    """Reads the raw file from papers directory, strips comments, and writes a cleaned version."""
+    input_path = SAVE_DIR / 'raw' / f'{arxiv_id}.md'
+    output_path = SAVE_DIR / 'cleaned' / f'{arxiv_id}_cleaned.md'
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+
+    if output_path.exists():
+        print(f'Cleaned paper {arxiv_id} already exists at: {output_path.relative_to(PROJECT_ROOT)}')
+        return output_path
+
+    if not input_path.exists():
+        print(f"Error: Raw paper file not found at {input_path}")
+        return None
+        
+    formula_text = input_path.read_text(encoding='utf-8')
     lines = formula_text.split('\n')
     cleaned = [l for l in lines if not re.match(r'^\s*%', l)]
-    with open(f'{arxiv_id}_cleaned.md', 'w', encoding='utf-8') as f:
+
+    with open(output_path, 'w', encoding='utf-8') as f:
         f.write('\n'.join(cleaned))
 
-
+    print(f'Cleaned paper saved at: {output_path.relative_to(PROJECT_ROOT)}')
+    return output_path
 
 if __name__ == "__main__":
     attention_paper_id = '1706.03762'

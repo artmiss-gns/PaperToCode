@@ -56,7 +56,7 @@ class Chunk(BaseModel):
     def add_section(self, section: Section):
         self.sections.append(section)
 
-
+# TODO: Put these functions into a class
 def parse_header_tree(markdown_text: str) -> list[Section]:
     """
     Tokenize with markdown-it-py and build a flat list of Sections.
@@ -266,3 +266,4 @@ def chunk_markdown_document(
         print(f"Saved final leftover chunk: {chunk.token_count} tokens")
 
     print(f"\nTotal chunks generated: {len(chunk_list)}")
+    return chunk_list

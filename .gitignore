@@ -14,3 +14,6 @@ wheels/
 # other
 tests/*
 .env
+notes.md
+/.qdrant_storage/
+/.papers/
