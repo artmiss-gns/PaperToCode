@@ -155,14 +155,18 @@ class QdrantVectorStore:
         )
         print(f"added chunk {index}")
 
-
     def retrieve(self, query_text: str, num_results: int = 1):
         dense_query_response = self.get_dense_embedding(query_text, task_type="RETRIEVAL_QUERY") # NOTE -> if you change the model, these values might change
         sparse_query_response = self.get_sparse_embedding(query_text)
-        sparse_query_response = models.SparseVector(
-            indices=sparse_query_response.indices,
-            values=sparse_query_response.values
-        )
+        sparse_query_response = [models.SparseVector(
+            indices=sv.indices,
+            values=sv.values,
+        ) for sv in sparse_query_response]
+
+        # TODO: we can use batch embedding here for requests when implementig the agents.
+        dense_query_response = dense_query_response[0]
+        sparse_query_response = sparse_query_response[0]
+
         search_results = self.qdrant_client.query_points(
             collection_name=self.collection_name,
             prefetch=[
