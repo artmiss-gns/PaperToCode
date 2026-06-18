@@ -35,6 +35,7 @@ class Section(BaseModel):
 
 class Chunk(BaseModel):
     sections: List[Section] = Field(default_factory=list)
+    chunk_id: int | None = None
 
     @property
     def token_count(self) -> int:
@@ -264,6 +265,10 @@ def chunk_markdown_document(
     if chunk.token_count > 0:
         chunk_list.append(chunk)
         print(f"Saved final leftover chunk: {chunk.token_count} tokens")
+
+    # TODO: We can set the id in the main loop, but since its too complicated, it gets bugy. Later on we should fix the main loop to has a more clear logic and remove this part
+    for id, chunk in enumerate(chunk_list):
+        chunk.chunk_id = id
 
     print(f"\nTotal chunks generated: {len(chunk_list)}")
     return chunk_list
