@@ -3,8 +3,10 @@ from src.core.config import settings
 from fastembed import SparseTextEmbedding, SparseEmbedding
 from qdrant_client import models
 import uuid
-from typing import List
+from typing import List, Literal
 from src.rag.chunker import Chunk
+from google.genai import types
+from pydantic import validate_call
 
 class QdrantVectorStore:
     def __init__(self):
@@ -37,22 +39,40 @@ class QdrantVectorStore:
 
         print(f"Collection ({self.collection_name}) created successfully in Qdrant at {('persistent storage') if hasattr(settings.db, 'path') else ('memory')}.")
 
-    def get_dense_embedding(self, text_content: str, task_type:str) -> list[float]:
+    @validate_call
+    def get_dense_embedding(
+        self, text_content: str | List[str] | List[Chunk], task_type: Literal['RETRIEVAL_DOCUMENT', 'RETRIEVAL_QUERY']
+    ) -> List[list[float]]:
+        if isinstance(text_content, list) and isinstance(text_content[0], Chunk):
+            text_content = [chunk.raw_text for chunk in text_content]
+        elif isinstance(text_content, list) and isinstance(text_content[0], str):
+            pass
+        elif isinstance(text_content, str):
+            text_content = [text_content]
+
+        contents = [types.Content(parts=[types.Part(text=t)]) for t in text_content]
         response = self.gemini_client.models.embed_content(
             model=settings.rag_config.dense_model_name, # NOTE, we are setting both model embed size and the db size the same, they can be different though
-            contents=text_content,
+            contents=contents,
             config={
                 "output_dimensionality": settings.rag_config.dense_dim,
                 'task_type': task_type,
             }
         )
-        return response.embeddings[0].values
+        return [emb.values for emb in response.embeddings]
 
-    def get_sparse_embedding(self, text_content: str) -> SparseEmbedding:
-        return list(self.sparse_model.embed(text_content))[0]
+    def get_sparse_embedding(self, text_content: str | List[str] | List[Chunk]) -> List[SparseEmbedding]:
+        if isinstance(text_content, list) and isinstance(text_content[0], Chunk):
+            text_content = [chunk.raw_text for chunk in text_content]
+        elif isinstance(text_content, list) and isinstance(text_content[0], str):
+            pass
+        elif isinstance(text_content, str):
+            text_content = [text_content]
+        else:
+            raise TypeError(f"Invalid type for text_content: {type(text_content)}. Expected str, List[str], or List[Chunk].")
 
-    # TODO: Implement batched upserts to prevent API rate limits and reduce network I/O.
-    # FIXME: Switch from Gemini single-string embeddings to batch requests.
+        return list(self.sparse_model.embed(text_content))
+
     # FIXME: Separate add_chunks and retrieve methods when adding agents. Agent shouldn't have access to add_chunks() function
     def add_chunks(self, chunk_list: List[Chunk], paper_arxiv_id: str, paper_name: str, rewrite: bool = False):
         '''add chunks to the collection'''
@@ -95,13 +115,17 @@ class QdrantVectorStore:
                     )
                 )
 
+        dense_vectors = self.get_dense_embedding(chunk_list, task_type="RETRIEVAL_DOCUMENT") # NOTE -> if you change the model, these values might change
+        sparse_vectors = self.get_sparse_embedding(chunk_list)
+        sparse_vectors = [models.SparseVector(
+            indices=sv.indices,
+            values=sv.values,
+        ) for sv in sparse_vectors]
+
+        payloads = []
+        ids = []
         for index, chunk in enumerate(chunk_list):
-            dense_vector = self.get_dense_embedding(chunk.raw_text, task_type="RETRIEVAL_DOCUMENT") # NOTE -> if you change the model, these values might change
-            sparse_vector = self.get_sparse_embedding(chunk.raw_text)
-            sparse_vector = models.SparseVector(
-                indices=sparse_vector.indices,
-                values=sparse_vector.values
-            )
+            # constructing the payload
             payload = {
                 'paper_arxiv_id': paper_arxiv_id,
                 'paper_name': paper_name,
@@ -110,22 +134,26 @@ class QdrantVectorStore:
                 'text': chunk.raw_text,
             }
 
+            # constructing the point id
             unique_string = f"{paper_arxiv_id}_{index}"
             point_id = str(uuid.uuid5(uuid.NAMESPACE_URL, unique_string))
-            self.qdrant_client.upsert(
-                collection_name=self.collection_name,
-                points=[
-                    models.PointStruct(
-                        id=point_id,
-                        vector={
-                            'dense': dense_vector,
-                            'sparse': sparse_vector,
-                        },
-                        payload=payload
-                    )
-                ]
+
+            # add the itmes constructed above to the lists
+            payloads.append(payload)
+            ids.append(point_id)
+
+        self.qdrant_client.upsert(
+            collection_name=self.collection_name,
+            points=models.Batch(
+                ids=ids,
+                vectors={
+                    'dense': dense_vectors,
+                    'sparse': sparse_vectors,
+                },
+                payloads=payloads
             )
-            print(f"added chunk {index}")
+        )
+        print(f"added chunk {index}")
 
 
     def retrieve(self, query_text: str, num_results: int = 1):
