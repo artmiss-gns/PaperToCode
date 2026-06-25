@@ -1,0 +1,44 @@
+# src/core/models.py
+from google import genai
+from qdrant_client import QdrantClient
+from src.core.config import settings
+import sys
+import atexit
+
+def _close_qdrant_client():
+    """Gracefully closes the global Qdrant client before Python shuts down."""
+    client = sys.modules.get("QDRANT_GLOBAL_CLIENT")
+    if client is not None:
+        print("\nShutting down Qdrant connection gracefully...")
+        try:
+            client.close()
+        except Exception:
+            pass
+
+# Register the cleanup function to run right before the script exits
+atexit.register(_close_qdrant_client)
+
+# TODO: When using docker in production, there is no need to hadnle the client this way.
+def get_qdrant_client() -> QdrantClient:
+    """Returns a bulletproof singleton instance of the Qdrant Client."""
+    
+    # Use Python's global system memory to bypass double-import file locks
+    if "QDRANT_GLOBAL_CLIENT" not in sys.modules:
+        if hasattr(settings.db, "path") and settings.db.path:
+            print(f"Initializing local Qdrant engine at: {settings.db.path}")
+            client = QdrantClient(path=str(settings.db.path))
+        elif hasattr(settings.db, "location") and settings.db.location:
+            print(f"Connecting to remote Qdrant at: {settings.db.location}")
+            client = QdrantClient(location=settings.db.location)
+        else:
+            print("Initializing in-memory Qdrant database.")
+            client = QdrantClient(location=":memory:")
+            
+        # Lock it into system memory
+        sys.modules["QDRANT_GLOBAL_CLIENT"] = client
+        
+    return sys.modules["QDRANT_GLOBAL_CLIENT"]
+
+def get_gemini_client():
+    """Returns a singleton instance of the Gemini API Client."""
+    return genai.Client(api_key=settings.gemini_api_key)
