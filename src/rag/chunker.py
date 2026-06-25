@@ -7,7 +7,7 @@ import re
 from collections import Counter
 
 tokenizer = tiktoken.get_encoding("o200k_harmony")
-def count_token(text: str):
+def count_token(text: str) -> int:
     return len(tokenizer.encode_ordinary(text))
 
 

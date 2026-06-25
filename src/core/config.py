@@ -1,4 +1,3 @@
-# src/config.py
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from pydantic import BaseModel, Field
 from pathlib import Path

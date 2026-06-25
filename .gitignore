@@ -17,3 +17,4 @@ tests/*
 notes.md
 /.qdrant_storage/
 /.papers/
+.vscode
