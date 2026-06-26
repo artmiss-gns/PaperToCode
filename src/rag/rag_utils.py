@@ -2,7 +2,7 @@ from pydantic import BaseModel
 from qdrant_client import models
 from src.core.clients import get_qdrant_client
 from typing import List
-
+from src.core.config import settings
 
 class Header(BaseModel):
     header_path: str
@@ -22,8 +22,8 @@ def get_headings(paper_arxiv_id):
     vclient = get_qdrant_client()
     while True:
         # Scroll to retrieve points in batches
-        points, offset = vclient.qdrant_client.scroll(
-            collection_name=vclient.collection_name,
+        points, offset = vclient.scroll(
+            collection_name=settings.db.collection_name,
             limit=100,
             with_payload=True,
             with_vectors=False,

@@ -53,12 +53,12 @@ class AppSettings(BaseSettings):
     """
 
     # Keys
-    gemini_api_key: str = Field(..., env="GEMINI_API_KEY")
-    nvidia_api_key: str = Field(..., env="NVIDIA_API_KEY")
-    groq_api_key: str = Field(..., env="GROQ_API_KEY")
-    cerebras_api_key: str = Field(..., env="CEREBRAS_API_KEY")
-    openmodel_api_key: str = Field(..., env="OPENMODEL_API_KEY")
-    openrouter_api_key: str = Field(..., env="OPENROUTER_API_KEY")
+    gemini_api_key: str = Field(validation_alias="GEMINI_API_KEY")
+    nvidia_api_key: str = Field(validation_alias="NVIDIA_API_KEY")
+    groq_api_key: str = Field(validation_alias="GROQ_API_KEY")
+    cerebras_api_key: str = Field(validation_alias="CEREBRAS_API_KEY")
+    openmodel_api_key: str = Field(validation_alias="OPENMODEL_API_KEY")
+    openrouter_api_key: str = Field(validation_alias="OPENROUTER_API_KEY")
 
     # Sub-configs
     db: QdrantConfig = QdrantConfig()

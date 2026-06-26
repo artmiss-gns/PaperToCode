@@ -141,6 +141,7 @@ class PaperRetriever:
         self.qdrant_client = get_qdrant_client()
         self.embedder = DualEmbedder()
         self.collection_name = settings.db.collection_name
+        # FIXME: we should also apply a filter based on the paper_arxiv_id if we want to only search within a specific paper
 
     def search(self, query_text: str, num_results: int = 1):
         """Your existing hybrid retrieval logic (Prefetch + RRF)."""
@@ -151,7 +152,7 @@ class PaperRetriever:
             values=sv.values,
         ) for sv in sparse_query_response]
 
-        # TODO: we can use batch embedding here for requests when implementig the agents.
+        # FIXME: we can use batch embedding here for requests when implementig the agents.
         dense_query_response = dense_query_response[0]
         sparse_query_response = sparse_query_response[0]
 

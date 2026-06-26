@@ -51,9 +51,9 @@ def get_deepseek_v4_flash(thinking=False, temperature=None) -> ChatOpenAI:
     Returns the base ChatOpenAI client.
     """
     return ChatOpenAI(
-        base_url="https://integrate.api.nvidia.com/v1",
+        base_url="https://openrouter.ai/api/v1",
         api_key=settings.openrouter_api_key,
-        model="deepseek-ai/deepseek-v4-flash",
+        model="deepseek/deepseek-v4-flash",
         temperature=temperature,
         extra_body={
             "chat_template_kwargs": {

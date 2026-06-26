@@ -1,4 +1,4 @@
-from core.clients import get_gemini_client, get_qdrant_client
+from src.core.clients import get_gemini_client, get_qdrant_client
 from src.core.config import settings
 from fastembed import SparseTextEmbedding, SparseEmbedding
 import uuid
