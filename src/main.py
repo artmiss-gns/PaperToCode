@@ -35,5 +35,4 @@ def main():
 
 
 main()
-
-
+# tracer_provider.shutdown()

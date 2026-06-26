@@ -4,8 +4,10 @@ from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
 
+
 class QdrantConfig(BaseModel):
     """Database connection and schema settings."""
+
     collection_name: str = "paper_chunks"
     path: Path = PROJECT_ROOT / ".qdrant_storage"  # Local persistent storage path
 
@@ -24,7 +26,8 @@ class QdrantConfig(BaseModel):
     # 4. Qdrant Cloud Cluster (Production cloud instance):
     #    location = "https://your-cluster-id.cloud.qdrant.io:6333"
     # -------------------------------------------
-    
+
+
 class RAGConfig(BaseModel):
     # Chunk size settings
     chunk_size_low: int = 1200
@@ -42,23 +45,29 @@ class RAGConfig(BaseModel):
     dense_top_k: int = 5
     sparse_top_k: int = 5
 
+
 class AppSettings(BaseSettings):
     """
-    The root configuration object. 
+    The root configuration object.
     It automatically reads from environment variables or a .env file.
     """
+
     # Keys
     gemini_api_key: str = Field(..., env="GEMINI_API_KEY")
-    
+    nvidia_api_key: str = Field(..., env="NVIDIA_API_KEY")
+    groq_api_key: str = Field(..., env="GROQ_API_KEY")
+    cerebras_api_key: str = Field(..., env="CEREBRAS_API_KEY")
+    openmodel_api_key: str = Field(..., env="OPENMODEL_API_KEY")
+    openrouter_api_key: str = Field(..., env="OPENROUTER_API_KEY")
+
     # Sub-configs
     db: QdrantConfig = QdrantConfig()
     rag_config: RAGConfig = RAGConfig()
 
     # Tells Pydantic to look for a .env file in the root directory
     model_config = SettingsConfigDict(
-        env_file=".env", 
-        env_file_encoding="utf-8", 
-        extra="ignore"
+        env_file=".env", env_file_encoding="utf-8", extra="ignore"
     )
+
 
 settings = AppSettings()
