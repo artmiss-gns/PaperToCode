@@ -5,7 +5,12 @@ from typing import List
 import tiktoken
 import re
 from collections import Counter
+from src.core.logger import get_logger
+import logging
 
+logger = get_logger(__name__)
+
+# FIXME: Use the appropriate tokenizer based on the LLM model
 tokenizer = tiktoken.get_encoding("o200k_harmony")
 def count_token(text: str) -> int:
     return len(tokenizer.encode_ordinary(text))
@@ -197,6 +202,8 @@ def chunk_markdown_document(
     with open(paper_file) as f:
         text = f.read()
 
+    logger.info("Chunking the document")
+    
     sections = parse_header_tree(text)
     boundary_level = detect_boundary_level(sections)
 
@@ -212,7 +219,7 @@ def chunk_markdown_document(
         # regardless of whether the current chunk is full or not.
         if (chunk.sections and section.boundary_ancestor(boundary_level) != chunk.sections[-1].boundary_ancestor(boundary_level) and chunk.token_count > 0):
             chunk_list.append(chunk)
-            print(f"Flushed at boundary '{chunk.sections[-1].boundary_ancestor(boundary_level)}': {chunk.token_count} tokens")
+            logger.debug(f"Flushed at boundary '{chunk.sections[-1].boundary_ancestor(boundary_level)}': {chunk.token_count} tokens")
             chunk = Chunk(sections=[])
 
         # CONDITION 1: Adding this section busts the high limit
@@ -221,7 +228,7 @@ def chunk_markdown_document(
             # A. Save the current accumulator chunk if it has data
             if chunk.token_count > 0:
                 chunk_list.append(chunk)
-                print(f"Saved accumulated chunk: {chunk.token_count} tokens")
+                logger.debug(f"Saved accumulated chunk: {chunk.token_count} tokens")
                 chunk = Chunk(sections=[])
 
             # B. Deal with the incoming section itself
@@ -231,11 +238,11 @@ def chunk_markdown_document(
                 if is_special_chunk(section.full_text) and section_token_count <= chunk_hard_cap_limit:
                     special_chunk = Chunk(sections=[section])
                     chunk_list.append(special_chunk)
-                    print(f"Saved SPECIAL oversized chunk: {special_chunk.token_count} tokens")
+                    logger.debug(f"Saved SPECIAL oversized chunk: {special_chunk.token_count} tokens")
 
                 # Oversized and not special — chop it up
                 else:
-                    print(f"Splitting oversized section: {section_token_count} tokens...")
+                    logger.debug(f"Splitting oversized section: {section_token_count} tokens...")
                     for sub_text in recursive_chunk_text(text=section.full_text, high_limit=chunk_size_high):
                         new_section = Section(
                             level=section.level,
@@ -244,7 +251,7 @@ def chunk_markdown_document(
                             header_path=section.header_path
                         )
                         chunk_list.append(Chunk(sections=[new_section]))
-                        print(f"  -> Saved split chunk: {count_token(sub_text)} tokens")
+                        logger.debug(f"  -> Saved split chunk: {count_token(sub_text)} tokens")
 
             else:
                 # Normal-size section, just didn't fit in the old chunk.
@@ -254,7 +261,7 @@ def chunk_markdown_document(
         elif chunk.token_count + section_token_count >= chunk_size_low:
             chunk.add_section(section)
             chunk_list.append(chunk)
-            print(f"Saved sweet-spot chunk: {chunk.token_count} tokens")
+            logger.debug(f"Saved sweet-spot chunk: {chunk.token_count} tokens")
             chunk = Chunk(sections=[])
 
         # CONDITION 3: Still below low — keep accumulating
@@ -264,11 +271,11 @@ def chunk_markdown_document(
     # FINAL CLEANUP: save whatever is left in the open accumulator
     if chunk.token_count > 0:
         chunk_list.append(chunk)
-        print(f"Saved final leftover chunk: {chunk.token_count} tokens")
+        logger.debug(f"Saved final leftover chunk: {chunk.token_count} tokens")
 
     # TODO: We can set the id in the main loop, but since its too complicated, it gets bugy. Later on we should fix the main loop to has a more clear logic and remove this part
     for id, chunk in enumerate(chunk_list):
         chunk.chunk_id = id
 
-    print(f"\nTotal chunks generated: {len(chunk_list)}")
+    logger.debug(f"\nTotal chunks generated: {len(chunk_list)}")
     return chunk_list

@@ -3,6 +3,9 @@ from qdrant_client import models
 from src.core.clients import get_qdrant_client
 from typing import List
 from src.core.config import settings
+from src.core.logger import get_logger
+
+logger = get_logger(__name__)
 
 class Header(BaseModel):
     header_path: str
@@ -10,6 +13,7 @@ class Header(BaseModel):
 
 
 def paper_exists(paper_arxiv_id: str) -> bool:
+    logger.debug(f"Checking if paper {paper_arxiv_id} exists in the database")
     client = get_qdrant_client()
     results, _ = client.scroll(
         collection_name=settings.db.collection_name,
@@ -30,8 +34,9 @@ def paper_exists(paper_arxiv_id: str) -> bool:
 
 def get_headings(paper_arxiv_id):
     if not paper_exists(paper_arxiv_id):
-        raise ValueError(f"Paper {paper_arxiv_id} does not exist in the database.")
-
+        logger.error(f"Paper {paper_arxiv_id} does not exist in the database.")
+        return None
+    logger.debug(f"Getting headings for paper {paper_arxiv_id}")
     offset = None
     headers = []
     paper_filter = models.Filter(
@@ -69,6 +74,7 @@ def get_headings(paper_arxiv_id):
 
 
 def get_unique_heading(headings: List[Header]) -> List[str]:
+    logger.debug("Getting unique headings")
     unique_headings = []
     for h in headings:
         if h.header_path not in unique_headings:
@@ -77,6 +83,7 @@ def get_unique_heading(headings: List[Header]) -> List[str]:
 
 
 def format_heading(headings: List[str]) -> List[str]:
+    logger.debug("Formatting headings")
     output = ""
     for index in range(len(headings)):
         output += f"{index}" + " -> " + headings[index] + "\n"

@@ -6,7 +6,9 @@ from typing import List, Literal
 from src.rag.chunker import Chunk
 from google.genai import types
 from pydantic import validate_call
+from src.core.logger import get_logger
 
+logger = get_logger(__name__)
 
 class DualEmbedder:
     """Handles all text-to-vector transformations (Dense + Sparse)."""
@@ -25,6 +27,7 @@ class DualEmbedder:
         text_content: str | List[str] | List[Chunk],
         task_type: Literal["RETRIEVAL_DOCUMENT", "RETRIEVAL_QUERY"],
     ) -> List[list[float]]:
+        logger.debug("Getting dense embedding")
         if isinstance(text_content, list) and isinstance(text_content[0], Chunk):
             text_content = [chunk.raw_text for chunk in text_content]
         elif isinstance(text_content, list) and isinstance(text_content[0], str):
@@ -46,6 +49,7 @@ class DualEmbedder:
     def get_sparse_embedding(
         self, text_content: str | List[str] | List[Chunk]
     ) -> List[SparseEmbedding]:
+        logger.debug("Getting sparse embedding")
         if isinstance(text_content, list) and isinstance(text_content[0], Chunk):
             text_content = [chunk.raw_text for chunk in text_content]
         elif isinstance(text_content, list) and isinstance(text_content[0], str):

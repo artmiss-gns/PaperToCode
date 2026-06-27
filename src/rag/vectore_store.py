@@ -5,7 +5,9 @@ from src.core.config import settings
 from typing import List
 from src.rag.chunker import Chunk
 import uuid
+from src.core.logger import get_logger
 
+logger = get_logger(__name__)
 
 class PaperVectorStore:
     """WRITE ONLY: Used by the ingestion pipeline to add new papers."""
@@ -18,12 +20,10 @@ class PaperVectorStore:
         
     def _create_collection(self) -> None:
         if self.qdrant_client.collection_exists(collection_name=self.collection_name):
-            print(
-                f"Collection ({self.collection_name}) already exists. Skipping initialization."
-            )
+            logger.debug(f"Collection ({self.collection_name}) already exists. Skipping initialization.")
             return
 
-        print("Creating collection.")
+        logger.debug(f"Creating collection {self.collection_name}")
         self.qdrant_client.create_collection(
             collection_name=self.collection_name,
             # dense config
@@ -45,7 +45,7 @@ class PaperVectorStore:
             field_schema="keyword"
         )
 
-        print(
+        logger.info(
             f"Collection ({self.collection_name}) created successfully in Qdrant at {('persistent storage') if hasattr(settings.db, 'path') else ('memory')}."
         )
 
@@ -60,7 +60,7 @@ class PaperVectorStore:
 
         # TODO: Optimize the search for existing chunks
         # TODO: Add cacheing ?!
-
+        logger.debug(f"Add chunks to the collection {self.collection_name}")
         existing_chunks, _ = self.qdrant_client.scroll(
             collection_name=self.collection_name,
             scroll_filter=models.Filter(
@@ -78,14 +78,10 @@ class PaperVectorStore:
 
         if existing_chunks:
             if not rewrite:
-                print(
-                    f"Chunks for paper {paper_arxiv_id} already exist. Skipping chunk addition."
-                )
+                logger.debug(f"Chunks for paper {paper_arxiv_id} already exist. Skipping chunk addition.")
                 return
             else:
-                print(
-                    f"Chunks for paper {paper_arxiv_id} already exist. Deleting existing chunks for rewrite."
-                )
+                logger.debug(f"Chunks for paper {paper_arxiv_id} already exist. Deleting existing chunks for rewrite.")
                 self.qdrant_client.delete(
                     collection_name=self.collection_name,
                     points_selector=models.FilterSelector(
@@ -130,6 +126,7 @@ class PaperVectorStore:
             payloads.append(payload)
             ids.append(point_id)
 
+        logger.debug(f"Upserting {len(chunk_list)} chunks to the collection {self.collection_name}")
         self.qdrant_client.upsert(
             collection_name=self.collection_name,
             points=models.Batch(
@@ -141,7 +138,8 @@ class PaperVectorStore:
                 payloads=payloads,
             ),
         )
-        print(f"added chunk {index}")
+
+        logger.info(f"Added {len(chunk_list)} chunks to the collection {self.collection_name}")
 
 
 class PaperRetriever:
@@ -153,6 +151,8 @@ class PaperRetriever:
 
     def search(self, query_text: str, num_results: int = 1):
         """Your existing hybrid retrieval logic (Prefetch + RRF)."""
+        logger.info(f"RAG -> Searching for query in the collection {self.collection_name}")
+
         dense_query_response = self.embedder.get_dense_embedding(query_text, task_type="RETRIEVAL_QUERY") # NOTE -> if you change the model, these values might change
         sparse_query_response = self.embedder.get_sparse_embedding(query_text)
         sparse_query_response = [models.SparseVector(
@@ -193,6 +193,7 @@ class PaperRetriever:
 
     def get_points_by_id(self, point_ids: List):
         """The exact method Planner A needs to pull raw text by ID."""
+        logger.debug(f"RAG -> Getting points by ID: {point_ids}")
         return self.qdrant_client.retrieve(
             collection_name=self.collection_name,
             ids=point_ids,

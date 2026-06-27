@@ -1,6 +1,9 @@
 import httpx
 import re
 from pathlib import Path
+from src.core.logger import get_logger
+
+logger = get_logger(__name__)
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent if '__file__' in locals() else Path(".").resolve()
 SAVE_DIR = PROJECT_ROOT / ".papers"
@@ -14,7 +17,7 @@ def fetch_paper(arxiv_id: str) -> Path | None:
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
     if output_path.exists():
-        print(f'Paper {arxiv_id} already exists at: {output_path.relative_to(PROJECT_ROOT)}')
+        logger.debug(f'Paper {arxiv_id} already exists at: {output_path.relative_to(PROJECT_ROOT)}')
         return output_path
         
     headers = {
@@ -29,12 +32,12 @@ def fetch_paper(arxiv_id: str) -> Path | None:
             if response.status_code == 200:
                 with open(output_path, 'w+', encoding='utf-8') as f:
                     f.write(response.text)
-                print(f'Paper {arxiv_id} fetched successfully at: {output_path.relative_to(PROJECT_ROOT)}')
+                logger.info(f'Paper {arxiv_id} fetched successfully at: {output_path.relative_to(PROJECT_ROOT)}')
                 return output_path
             else:
-                print(f'Server replied with status: {response.status_code}')
+                logger.error(f'Server replied with status: {response.status_code}')
         except httpx.HTTPError as exc:
-            print(f"Network error: {exc}")
+            logger.error(f"Network error: {exc}")
     return None
 
 def strip_latex_comments(arxiv_id: str) -> Path | None:
@@ -44,11 +47,11 @@ def strip_latex_comments(arxiv_id: str) -> Path | None:
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
     if output_path.exists():
-        print(f'Cleaned paper {arxiv_id} already exists at: {output_path.relative_to(PROJECT_ROOT)}')
+        logger.debug(f'Cleaned paper {arxiv_id} already exists at: {output_path.relative_to(PROJECT_ROOT)}')
         return output_path
 
     if not input_path.exists():
-        print(f"Error: Raw paper file not found at {input_path}")
+        logger.error(f"Error: Raw paper file not found at {input_path}")
         return None
         
     formula_text = input_path.read_text(encoding='utf-8')
@@ -58,7 +61,7 @@ def strip_latex_comments(arxiv_id: str) -> Path | None:
     with open(output_path, 'w', encoding='utf-8') as f:
         f.write('\n'.join(cleaned))
 
-    print(f'Cleaned paper saved at: {output_path.relative_to(PROJECT_ROOT)}')
+    logger.info(f'Cleaned paper saved at: {output_path.relative_to(PROJECT_ROOT)}')
     return output_path
 
 if __name__ == "__main__":
