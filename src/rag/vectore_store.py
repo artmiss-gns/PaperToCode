@@ -37,6 +37,14 @@ class PaperVectorStore:
             sparse_vectors_config={"sparse": models.SparseVectorParams()},
         )
 
+        # indexing paper_arxiv_id for fast filtering
+        # currently, if you have created the db already, this block won't work becuase we check if the index already exists and return
+        self.qdrant_client.create_payload_index(
+            collection_name=self.collection_name,
+            field_name="paper_arxiv_id",
+            field_schema="keyword"
+        )
+
         print(
             f"Collection ({self.collection_name}) created successfully in Qdrant at {('persistent storage') if hasattr(settings.db, 'path') else ('memory')}."
         )
@@ -141,6 +149,7 @@ class PaperRetriever:
         self.qdrant_client = get_qdrant_client()
         self.embedder = DualEmbedder()
         self.collection_name = settings.db.collection_name
+        # FIXME: we should also apply a filter based on the paper_arxiv_id if we want to only search within a specific paper
 
     def search(self, query_text: str, num_results: int = 1):
         """Your existing hybrid retrieval logic (Prefetch + RRF)."""
@@ -151,7 +160,7 @@ class PaperRetriever:
             values=sv.values,
         ) for sv in sparse_query_response]
 
-        # TODO: we can use batch embedding here for requests when implementig the agents.
+        # FIXME: we can use batch embedding here for requests when implementig the agents.
         dense_query_response = dense_query_response[0]
         sparse_query_response = sparse_query_response[0]
 

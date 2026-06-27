@@ -2,8 +2,10 @@
 from google import genai
 from qdrant_client import QdrantClient
 from src.core.config import settings
-import sys
+from langchain_openai import ChatOpenAI
 import atexit
+import sys
+
 
 def _close_qdrant_client():
     """Gracefully closes the global Qdrant client before Python shuts down."""
@@ -42,3 +44,23 @@ def get_qdrant_client() -> QdrantClient:
 def get_gemini_client():
     """Returns a singleton instance of the Gemini API Client."""
     return genai.Client(api_key=settings.gemini_api_key)
+
+
+def get_deepseek_v4_flash(temperature=None, extra_body: dict = {}) -> ChatOpenAI:
+    """
+    Returns the base ChatOpenAI client.
+    """
+    if extra_body == {}:
+        extra_body = {
+            "chat_template_kwargs": {
+                "thinking": False,
+                "enable_thinking": False,
+            }
+        }
+    return ChatOpenAI(
+        base_url="https://openrouter.ai/api/v1",
+        api_key=settings.openrouter_api_key,
+        model="deepseek/deepseek-v4-flash",
+        temperature=temperature,
+        extra_body=extra_body,
+    )
