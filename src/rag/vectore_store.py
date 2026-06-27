@@ -37,6 +37,14 @@ class PaperVectorStore:
             sparse_vectors_config={"sparse": models.SparseVectorParams()},
         )
 
+        # indexing paper_arxiv_id for fast filtering
+        # currently, if you have created the db already, this block won't work becuase we check if the index already exists and return
+        self.qdrant_client.create_payload_index(
+            collection_name=self.collection_name,
+            field_name="paper_arxiv_id",
+            field_schema="keyword"
+        )
+
         print(
             f"Collection ({self.collection_name}) created successfully in Qdrant at {('persistent storage') if hasattr(settings.db, 'path') else ('memory')}."
         )

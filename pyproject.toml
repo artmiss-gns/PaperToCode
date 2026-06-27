@@ -12,6 +12,7 @@ dependencies = [
     "langchain-anthropic>=1.4.7",
     "langchain-google-genai>=4.2.5",
     "langchain-openai>=1.1.9",
+    "langsmith>=0.8.14",
     "markdown-it-py>=4.2.0",
     "openinference-instrumentation-langchain>=0.1.66",
     "openinference-instrumentation-openai>=0.1.52",

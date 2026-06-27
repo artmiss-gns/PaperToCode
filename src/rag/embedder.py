@@ -14,6 +14,7 @@ class DualEmbedder:
     def __init__(self) -> None:
         self.qdrant_client = get_qdrant_client()
         self.gemini_client = get_gemini_client()
+        # TODO: It re-downloads the model every time, find a way to cache it
         self.sparse_model = SparseTextEmbedding(
             model_name=settings.rag_config.sparse_model_name
         )

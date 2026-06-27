@@ -9,7 +9,29 @@ class Header(BaseModel):
     point_id: str
 
 
+def paper_exists(paper_arxiv_id: str) -> bool:
+    client = get_qdrant_client()
+    results, _ = client.scroll(
+        collection_name=settings.db.collection_name,
+        scroll_filter=models.Filter(
+            must=[
+                models.FieldCondition(
+                    key="paper_arxiv_id",
+                    match=models.MatchValue(value=paper_arxiv_id)
+                )
+            ]
+        ),
+        limit=1,
+        with_payload=False,
+        with_vectors=False,
+    )
+    return len(results) > 0
+
+
 def get_headings(paper_arxiv_id):
+    if not paper_exists(paper_arxiv_id):
+        raise ValueError(f"Paper {paper_arxiv_id} does not exist in the database.")
+
     offset = None
     headers = []
     paper_filter = models.Filter(

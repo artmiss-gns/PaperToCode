@@ -46,19 +46,21 @@ def get_gemini_client():
     return genai.Client(api_key=settings.gemini_api_key)
 
 
-def get_deepseek_v4_flash(thinking=False, temperature=None) -> ChatOpenAI:
+def get_deepseek_v4_flash(temperature=None, extra_body: dict = {}) -> ChatOpenAI:
     """
     Returns the base ChatOpenAI client.
     """
+    if extra_body == {}:
+        extra_body = {
+            "chat_template_kwargs": {
+                "thinking": False,
+                "enable_thinking": False,
+            }
+        }
     return ChatOpenAI(
         base_url="https://openrouter.ai/api/v1",
         api_key=settings.openrouter_api_key,
         model="deepseek/deepseek-v4-flash",
         temperature=temperature,
-        extra_body={
-            "chat_template_kwargs": {
-                "thinking": thinking,
-                "enable_thinking": thinking,
-            }
-        },
+        extra_body=extra_body,
     )
