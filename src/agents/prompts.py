@@ -49,7 +49,7 @@ Do NOT include headings that represent:
 """
 
 
-PLANNER_A_GAP_FILLING_SYSTEM_MESSAGE = """\
+PLANNER_A_LOCAL_GAP_FILLING_SYSTEM_MESSAGE = """\
 You are an expert machine learning engineer preparing to implement a model's core architecture from an academic paper. 
 
 You have been provided with the structural anchors of the paper:
@@ -128,10 +128,5 @@ If none: "None stated."]
 [Every numerical value, dimension, or constant the paper explicitly provides. \
 Format: `name = value` with one line of context. \
 If none: "None stated."]
-
-## Unresolved Gaps
-[Details a developer would need that the paper does not provide, after your best synthesis effort. \
-Do not invent values to resolve these — list them honestly. \
-If nothing is missing: "None."]
 ---
 """

@@ -4,7 +4,7 @@ from src.rag.rag_utils import get_headings, get_unique_heading, format_heading
 from src.agents.prompts import (
     PLANNER_A_ANCHOR_IDENTIFIER_SYSTEM_MESSAGE,
     PLANNER_A_ENGINEERING_IDENTIFIER_SYSTEM_MESSAGE,
-    PLANNER_A_GAP_FILLING_SYSTEM_MESSAGE,
+    PLANNER_A_LOCAL_GAP_FILLING_SYSTEM_MESSAGE,
     PLANNER_A_SYNTHESIZER_SYSTEM_MESSAGE,
 )
 from src.core.clients import get_deepseek_v4_flash
@@ -105,12 +105,12 @@ def plannerA_context_generation(state: PlannerAState):
     return {"anchor_context": anchor_context, "core_sections_context": core_sections_context, "core_sections_point_ids": point_ids}
 
 
-def plannerA_gap_filling(state: PlannerAState):
+def plannerA_local_gap_filling(state: PlannerAState):
     logger = logging.LoggerAdapter(base_logger, extra={"arxiv_id": state.paper_arxiv_id, "graph": "plannerA"})
-    logger.info("Starting plannerA_gap_filling")
+    logger.info("Starting plannerA_local_gap_filling")
 
     message = [
-        SystemMessage(content=PLANNER_A_GAP_FILLING_SYSTEM_MESSAGE.format(anchor_context=state.anchor_context, core_sections_context=state.core_sections_context)),
+        SystemMessage(content=PLANNER_A_LOCAL_GAP_FILLING_SYSTEM_MESSAGE.format(anchor_context=state.anchor_context, core_sections_context=state.core_sections_context)),
         HumanMessage(content="Analyze the provided contexts and generate the required search queries."),
     ]
     llm = get_deepseek_v4_flash()
@@ -129,11 +129,12 @@ def plannerA_gap_filling(state: PlannerAState):
     # FIXME: After adding batch retrival, match this part to that
     updated_core_context = state.core_sections_context
     updated_point_ids = state.core_sections_point_ids
-    logger.info(f"Querying Retriver to get missing information: {response.search_queries}")
+    logger.debug(f"Querying Retriver to get missing information: {response.search_queries}")
     for query in response.search_queries:
         retriever = PaperRetriever()
         r = retriever.search(query_text=query, num_results=1)
         if r.points[0].id not in state.core_sections_point_ids:
+            logger.debug("PlannerA Local Gap filler: found a chunk, adding to core_context")
             updated_core_context += r.points[0].payload.get("text", "") + "\n\n"
             updated_point_ids.append(r.points[0].id)
 

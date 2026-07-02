@@ -5,7 +5,7 @@ from src.rag.vectore_store import PaperVectorStore, PaperRetriever
 from dotenv import load_dotenv
 from langgraph.graph import StateGraph, START, END
 from src.agents.state_schemas import PlannerAState
-from src.agents.nodes import plannerA_context_generation, plannerA_gap_filling, plannerA_synthesizer
+from src.agents.nodes import plannerA_context_generation, plannerA_local_gap_filling, plannerA_synthesizer
 load_dotenv()
 
 
@@ -47,13 +47,13 @@ def build_graph():
 
     # nodes
     graph_builder.add_node("plannerA_context_generation", plannerA_context_generation)
-    graph_builder.add_node("plannerA_gap_filling", plannerA_gap_filling)
+    graph_builder.add_node("plannerA_local_gap_filling", plannerA_local_gap_filling)
     graph_builder.add_node("plannerA_synthesizer", plannerA_synthesizer)
 
     # edges
     graph_builder.add_edge(START, "plannerA_context_generation")
-    graph_builder.add_edge("plannerA_context_generation", "plannerA_gap_filling")
-    graph_builder.add_edge("plannerA_gap_filling", "plannerA_synthesizer")
+    graph_builder.add_edge("plannerA_context_generation", "plannerA_local_gap_filling")
+    graph_builder.add_edge("plannerA_local_gap_filling", "plannerA_synthesizer")
     graph_builder.add_edge("plannerA_synthesizer", END)
 
     # compile
