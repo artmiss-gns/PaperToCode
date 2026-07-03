@@ -17,7 +17,7 @@ class PaperVectorStore:
         self.embedder = DualEmbedder()
         self.collection_name = settings.db.collection_name
         self._create_collection()
-        
+
     def _create_collection(self) -> None:
         if self.qdrant_client.collection_exists(collection_name=self.collection_name):
             logger.debug(f"Collection ({self.collection_name}) already exists. Skipping initialization.")
@@ -147,11 +147,21 @@ class PaperRetriever:
         self.qdrant_client = get_qdrant_client()
         self.embedder = DualEmbedder()
         self.collection_name = settings.db.collection_name
-        # FIXME: we should also apply a filter based on the paper_arxiv_id if we want to only search within a specific paper
 
-    def search(self, query_text: str, num_results: int = 1):
-        """Your existing hybrid retrieval logic (Prefetch + RRF)."""
+    def search(self, query_text:str, paper_arxiv_id:str = None, num_results:int = 1, dense_limit:int = 5, sparse_limit:int = 5):
         logger.info(f"RAG -> Searching for query in the collection {self.collection_name}")
+
+
+        query_arxiv_id_filter = None
+        if paper_arxiv_id is not None:
+            query_arxiv_id_filter = models.Filter(
+                must=[
+                    models.FieldCondition(
+                        key="paper_arxiv_id",
+                        match=models.MatchValue(value=paper_arxiv_id),
+                    )
+                ]
+            )
 
         dense_query_response = self.embedder.get_dense_embedding(query_text, task_type="RETRIEVAL_QUERY") # NOTE -> if you change the model, these values might change
         sparse_query_response = self.embedder.get_sparse_embedding(query_text)
@@ -167,18 +177,18 @@ class PaperRetriever:
         search_results = self.qdrant_client.query_points(
             collection_name=self.collection_name,
             prefetch=[
-                # Sub-query 1: Search the sparse index
-                models.Prefetch(
-                    query=sparse_query_response,
-                    using="sparse",
-                    limit=settings.rag_config.sparse_top_k
-                ),
-                # Sub-query 2: Search the dense index 
+                # Sub-query 1: Search the dense index
                 models.Prefetch(
                     query=dense_query_response,
                     using="dense",
-                    limit=settings.rag_config.dense_top_k
-                )
+                    limit=dense_limit
+                ),
+                # Sub-query 2: Search the sparse index
+                models.Prefetch(
+                    query=sparse_query_response,
+                    using="sparse",
+                    limit=sparse_limit,
+                ),
             ],
             # query=models.FusionQuery(fusion=models.Fusion.RRF),
             query=models.RrfQuery(
@@ -186,6 +196,7 @@ class PaperRetriever:
                     weights=[settings.rag_config.rrf_dense_weight, settings.rag_config.rrf_sparse_weight] # e.g.: dense: 0.6, sparse: 0.4
                 )
             ),
+            query_filter=query_arxiv_id_filter,
             limit=num_results,
         )
 

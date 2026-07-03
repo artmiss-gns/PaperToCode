@@ -42,8 +42,7 @@ class RAGConfig(BaseModel):
     # Algorithm tuning parameters
     rrf_dense_weight: float = 0.6
     rrf_sparse_weight: float = 0.4
-    dense_top_k: int = 5
-    sparse_top_k: int = 5
+
 
 
 class AppSettings(BaseSettings):
@@ -59,6 +58,8 @@ class AppSettings(BaseSettings):
     cerebras_api_key: str = Field(validation_alias="CEREBRAS_API_KEY")
     openmodel_api_key: str = Field(validation_alias="OPENMODEL_API_KEY")
     openrouter_api_key: str = Field(validation_alias="OPENROUTER_API_KEY")
+    serper_api_key: str = Field(validation_alias="SERPER_API_KEY")
+    tavily_api_key: str = Field(validation_alias="TAVILY_API_KEY")
 
     # Sub-configs
     db: QdrantConfig = QdrantConfig()

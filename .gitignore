@@ -18,3 +18,6 @@ notes.md
 /.qdrant_storage/
 /.papers/
 .vscode
+/logs
+graph_structure.png
+.zed
