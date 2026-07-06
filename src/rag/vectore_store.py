@@ -2,7 +2,7 @@ from qdrant_client import models
 from src.core.clients import get_qdrant_client
 from src.rag.embedder import DualEmbedder
 from src.core.config import settings
-from typing import List
+from typing import List, Union
 from src.rag.chunker import Chunk
 import uuid
 from src.core.logger import get_logger
@@ -148,10 +148,31 @@ class PaperRetriever:
         self.embedder = DualEmbedder()
         self.collection_name = settings.db.collection_name
 
-    def search(self, query_text:str, paper_arxiv_id:str = None, num_results:int = 1, dense_limit:int = 5, sparse_limit:int = 5):
-        logger.info(f"RAG -> Searching for query in the collection {self.collection_name}")
+    def search(self, query_text: Union[str, List[str]], paper_arxiv_id: str = None, num_results: int = 1, dense_limit: int = 5, sparse_limit: int = 5):
+        """
+        Search for query/queries in the collection.
 
+        Args:
+            query_text: Single query string or list of query strings
+            paper_arxiv_id: Optional filter by paper arXiv ID
+            num_results: Number of results to return per query
+            dense_limit: Limit for dense vector search
+            sparse_limit: Limit for sparse vector search
 
+        Returns:
+            Single QueryResponse for str input, List[QueryResponse] for List[str] input
+        """
+        # Determine if single or batch query
+        is_single_query = isinstance(query_text, str)
+
+        if is_single_query:
+            logger.info(f"RAG -> Searching for single query in the collection {self.collection_name}")
+            query_list = [query_text]
+        else:
+            logger.info(f"RAG -> Searching for {len(query_text)} queries in the collection {self.collection_name}")
+            query_list = query_text
+
+        # Prepare filter
         query_arxiv_id_filter = None
         if paper_arxiv_id is not None:
             query_arxiv_id_filter = models.Filter(
@@ -163,44 +184,81 @@ class PaperRetriever:
                 ]
             )
 
-        dense_query_response = self.embedder.get_dense_embedding(query_text, task_type="RETRIEVAL_QUERY") # NOTE -> if you change the model, these values might change
-        sparse_query_response = self.embedder.get_sparse_embedding(query_text)
-        sparse_query_response = [models.SparseVector(
+        # Use batch embedding for all queries
+        dense_query_responses = self.embedder.get_dense_embedding(query_list, task_type="RETRIEVAL_QUERY")
+        sparse_query_responses = self.embedder.get_sparse_embedding(query_list)
+        sparse_query_responses = [models.SparseVector(
             indices=sv.indices,
             values=sv.values,
-        ) for sv in sparse_query_response]
+        ) for sv in sparse_query_responses]
 
-        # FIXME: we can use batch embedding here for requests when implementig the agents.
-        dense_query_response = dense_query_response[0]
-        sparse_query_response = sparse_query_response[0]
+        # Handle single vs batch query
+        if is_single_query:
+            # Single query: maintain backward compatibility
+            dense_query_response = dense_query_responses[0]
+            sparse_query_response = sparse_query_responses[0]
 
-        search_results = self.qdrant_client.query_points(
-            collection_name=self.collection_name,
-            prefetch=[
-                # Sub-query 1: Search the dense index
-                models.Prefetch(
-                    query=dense_query_response,
-                    using="dense",
-                    limit=dense_limit
+            search_results = self.qdrant_client.query_points(
+                collection_name=self.collection_name,
+                prefetch=[
+                    # Sub-query 1: Search the dense index
+                    models.Prefetch(
+                        query=dense_query_response,
+                        using="dense",
+                        limit=dense_limit
+                    ),
+                    # Sub-query 2: Search the sparse index
+                    models.Prefetch(
+                        query=sparse_query_response,
+                        using="sparse",
+                        limit=sparse_limit,
+                    ),
+                ],
+                query=models.RrfQuery(
+                    rrf=models.Rrf(
+                        weights=[settings.rag_config.rrf_dense_weight, settings.rag_config.rrf_sparse_weight]
+                    )
                 ),
-                # Sub-query 2: Search the sparse index
-                models.Prefetch(
-                    query=sparse_query_response,
-                    using="sparse",
-                    limit=sparse_limit,
-                ),
-            ],
-            # query=models.FusionQuery(fusion=models.Fusion.RRF),
-            query=models.RrfQuery(
-                rrf=models.Rrf(
-                    weights=[settings.rag_config.rrf_dense_weight, settings.rag_config.rrf_sparse_weight] # e.g.: dense: 0.6, sparse: 0.4
+                query_filter=query_arxiv_id_filter,
+                limit=num_results,
+            )
+
+            return search_results
+        else:
+            # Multiple queries: use batch query for efficiency
+            search_requests = []
+            for dense_vec, sparse_vec in zip(dense_query_responses, sparse_query_responses):
+                search_requests.append(
+                    models.QueryRequest(
+                        prefetch=[
+                            models.Prefetch(
+                                query=dense_vec,
+                                using="dense",
+                                limit=dense_limit
+                            ),
+                            models.Prefetch(
+                                query=sparse_vec,
+                                using="sparse",
+                                limit=sparse_limit,
+                            ),
+                        ],
+                        query=models.RrfQuery(
+                            rrf=models.Rrf(
+                                weights=[settings.rag_config.rrf_dense_weight, settings.rag_config.rrf_sparse_weight]
+                            )
+                        ),
+                        filter=query_arxiv_id_filter,
+                        limit=num_results,
+                        with_payload=True,
+                    )
                 )
-            ),
-            query_filter=query_arxiv_id_filter,
-            limit=num_results,
-        )
 
-        return search_results
+            batch_results = self.qdrant_client.query_batch_points(
+                collection_name=self.collection_name,
+                requests=search_requests,
+            )
+
+            return batch_results
 
     def get_points_by_id(self, point_ids: List):
         """The exact method Planner A needs to pull raw text by ID."""
