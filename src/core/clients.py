@@ -3,9 +3,10 @@ from google import genai
 from qdrant_client import QdrantClient
 from src.core.config import settings
 from langchain_openai import ChatOpenAI
+from langchain_deepseek import ChatDeepSeek
 import atexit
 import sys
-
+from typing import Literal, Optional
 
 def _close_qdrant_client():
     """Gracefully closes the global Qdrant client before Python shuts down."""
@@ -23,7 +24,7 @@ atexit.register(_close_qdrant_client)
 # TODO: When using docker in production, there is no need to hadnle the client this way.
 def get_qdrant_client() -> QdrantClient:
     """Returns a bulletproof singleton instance of the Qdrant Client."""
-    
+
     # Use Python's global system memory to bypass double-import file locks
     if "QDRANT_GLOBAL_CLIENT" not in sys.modules:
         if hasattr(settings.db, "path") and settings.db.path:
@@ -35,10 +36,10 @@ def get_qdrant_client() -> QdrantClient:
         else:
             print("Initializing in-memory Qdrant database.")
             client = QdrantClient(location=":memory:")
-            
+
         # Lock it into system memory
         sys.modules["QDRANT_GLOBAL_CLIENT"] = client
-        
+
     return sys.modules["QDRANT_GLOBAL_CLIENT"]
 
 def get_gemini_client():
@@ -46,9 +47,9 @@ def get_gemini_client():
     return genai.Client(api_key=settings.gemini_api_key)
 
 
-def get_deepseek_v4_flash(temperature=None, extra_body: dict = {}) -> ChatOpenAI:
+def get_deepseek_v4_flash(temperature=None, extra_body: dict = {}) -> ChatDeepSeek:
     """
-    Returns the base ChatOpenAI client.
+    Returns the base ChatDeepSeek client.
     """
     if extra_body == {}:
         extra_body = {
@@ -57,10 +58,30 @@ def get_deepseek_v4_flash(temperature=None, extra_body: dict = {}) -> ChatOpenAI
                 "enable_thinking": False,
             }
         }
-    return ChatOpenAI(
+    return ChatDeepSeek(
         base_url="https://openrouter.ai/api/v1",
         api_key=settings.openrouter_api_key,
         model="deepseek/deepseek-v4-flash",
+        temperature=temperature,
+        extra_body=extra_body,
+    )
+    # NOTE: Updated to use ChatDeepSeek client instead of ChatOpenAI because ChatOpenAI doens't show reasoning content
+
+def get_deepseek_v4_pro(temperature=None, extra_body: dict = {}) -> ChatDeepSeek:
+    """
+    Returns the base ChatDeepSeek client.
+    """
+    if extra_body == {}:
+        extra_body = {
+            "chat_template_kwargs": {
+                "thinking": False,
+                "enable_thinking": False,
+            }
+        }
+    return ChatDeepSeek(
+        base_url="https://openrouter.ai/api/v1",
+        api_key=settings.openrouter_api_key,
+        model="deepseek/deepseek-v4-pro",
         temperature=temperature,
         extra_body=extra_body,
     )

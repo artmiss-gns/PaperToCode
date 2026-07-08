@@ -10,6 +10,7 @@ class QdrantConfig(BaseModel):
 
     collection_name: str = "paper_chunks"
     path: Path = PROJECT_ROOT / ".qdrant_storage"  # Local persistent storage path
+    # TODO: Convert the mode to Docker after first version
 
     # location: str = ":memory:"
     # --- QDRANT CONNECTION OPTIONS REFERENCE ---
@@ -44,6 +45,13 @@ class RAGConfig(BaseModel):
     rrf_sparse_weight: float = 0.4
 
 
+class PlannerBConfig(BaseModel):
+    max_eval_rounds: int = 3
+    max_tool_calls_per_round: int = 4 # one of them is used for validate_dag, keep in mind.
+    designer_thinking_budget_initial: int = 10000
+    designer_thinking_budget_fix: int = 6000
+    eval_thinking_budget: int = 5000
+
 
 class AppSettings(BaseSettings):
     """
@@ -64,6 +72,7 @@ class AppSettings(BaseSettings):
     # Sub-configs
     db: QdrantConfig = QdrantConfig()
     rag_config: RAGConfig = RAGConfig()
+    plannerB_config: PlannerBConfig = PlannerBConfig()
 
     # Tells Pydantic to look for a .env file in the root directory
     model_config = SettingsConfigDict(

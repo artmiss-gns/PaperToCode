@@ -1,26 +1,40 @@
 import logging
+import json
+import re
+
 from langchain_core.messages import HumanMessage, SystemMessage, ToolMessage
-from src.agents.tools import web_search_tavily
+from langgraph.types import Overwrite
+
 from src.agents.prompts import (
     PLANNER_A_ANCHOR_IDENTIFIER_SYSTEM_MESSAGE,
     PLANNER_A_ENGINEERING_IDENTIFIER_SYSTEM_MESSAGE,
     PLANNER_A_LOCAL_GAP_FILLING_SYSTEM_MESSAGE,
     PLANNER_A_SYNTHESIZER_SYSTEM_MESSAGE,
-    PLANNER_B_GAP_IDENTIFIER_SYSTEM_MESSAGE,
     PLANNER_B_GAP_FILLER_WORKER_SYSTEM_MESSAGE,
+    PLANNER_B_GAP_IDENTIFIER_SYSTEM_MESSAGE,
+    PlannerB_BASE_DESIGNER_EVAL_SYSTEM_PROMPT,
+    PlannerB_BASE_DESIGNER_SYSTEM_PROMPT,
     PlannerB_GAP_FILLER_SYNTHESIZER_SYSTEM_MESSAGE,
+    PlannerB_LLM_FORMATTER_SYSTEM_PROMPT,
 )
 from src.agents.schemas import (
     FilterOutput,
     PlannerA_LocalGapFillingAgentOutput,
     PlannerB_GlobalGapFillingOutput,
+    FormattedDesign,
 )
 from src.agents.state_schemas import (
     PlannerAState,
+    PlannerBBaseDesignerState,
     PlannerBGapFillerWorkerState,
     PlannerBState,
 )
-from src.core.clients import get_deepseek_v4_flash
+
+from src.agents.utils import extract_design_dag, get_execution_waves
+
+from src.agents.tools import rag_search_tool, validate_design_dag, web_search_tavily, submit_verdict
+from src.core.clients import get_deepseek_v4_flash, get_deepseek_v4_pro
+from src.core.config import settings
 from src.core.logger import get_logger
 from src.rag.rag_utils import format_heading, get_headings, get_unique_heading
 from src.rag.vectore_store import PaperRetriever
@@ -188,12 +202,13 @@ def plannerA_synthesizer(state:PlannerAState):
 
 # -------------------------------- Planner B --------------------------------
 
+# -------- Gap filler
 async def plannerB_gap_finder(state: PlannerBState):
     '''This node identifies gaps in the research paper using the context from Planner A'''
     logger = logging.LoggerAdapter(base_logger, extra={"arxiv_id": state.paper_arxiv_id, "graph": "plannerB"})
     logger.info("Planner B - Gap Finder Started")
 
-    human_message = "Here is the context from the research paper:\n\n" + state.plannerA_context
+    human_message = "Here is the context from the research paper:\n\n" + state.base_context
     message = [
         SystemMessage(content=PLANNER_B_GAP_IDENTIFIER_SYSTEM_MESSAGE),
         HumanMessage(content=human_message)
@@ -294,4 +309,209 @@ async def plannerB_gap_filler_synthesizer(state: PlannerBState):
         },
     )
 
-    return {"plannerA_context": state.plannerA_context + "\n" + response.content}
+    return {"base_context": state.base_context + "\n" + response.content}
+
+
+# -------- Designer
+async def plannerB_base_design(state: PlannerBBaseDesignerState):
+    '''Design the base design.md for each individual task writer'''
+    logger = logging.LoggerAdapter(base_logger, extra={"arxiv_id": state.paper_arxiv_id, "graph": "plannerB"})
+    logger.info("Planner B - Designing base design")
+
+    if state.base_design_eval == "":
+        # first run
+        fix_mode = False
+        messages = [
+            SystemMessage(content=PlannerB_BASE_DESIGNER_SYSTEM_PROMPT),
+            HumanMessage(content=f"Context from Planner A:\n\n{state.base_context}"),
+        ]
+    else:
+        # eval -> fix needed
+        fix_mode = True
+        messages = [
+            SystemMessage(content=PlannerB_BASE_DESIGNER_SYSTEM_PROMPT),
+            HumanMessage(content=f"Context from Planner A:\n\n{state.base_context}"),
+            HumanMessage(content=f"Your previous design:\n\n{state.base_design}"),
+            HumanMessage(content=f"Eval result: {state.base_design_eval}"),
+        ]
+
+    extra_body = {
+        "chat_template_kwargs": {
+            "thinking": True,
+            "enable_thinking": True,
+            "thinking_budget": settings.plannerB_config.designer_thinking_budget_fix if fix_mode\
+                else settings.plannerB_config.designer_thinking_budget_initial, # TODO LATER: make the budget dynamic based on the paper difficulty
+        }
+    }
+    # TODO: Upgrade to better models later.
+    llm = get_deepseek_v4_flash(extra_body=extra_body)
+    # llm = get_deepseek_v4_pro(extra_body=extra_body)
+    response = await llm.ainvoke(
+        messages,
+        config={
+            "tags": ["planner-b", "base-designer"],
+            "metadata": {"arxiv_id": state.paper_arxiv_id},
+        },
+    )
+
+    return {
+        "base_design": response.content,
+        "eval_message_history": Overwrite([]),  # Reset the eval message history for next run
+        "eval_round_count": state.eval_round_count+1,
+        "tool_call_count": 0 # Reset the tool call count for the next run
+    }
+
+
+# TODO: Use a different model family for evaluation than the one used for designing
+# CRITICAL: The model we use or the way we use does not catch all bugs. the current design has some bugs and the eval can't catch it
+async def plannerB_base_design_eval(state: PlannerBBaseDesignerState):
+    '''Evaluates the base design.'''
+    logger = logging.LoggerAdapter(base_logger, extra={"arxiv_id": state.paper_arxiv_id, "graph": "plannerB"})
+    logger.info(f"Planner B - Evaluating base design - Round {state.eval_round_count} out of {settings.plannerB_config.max_eval_rounds}")
+    logger.info(f"Tool call count: {state.tool_call_count}")
+
+    is_final_round = state.eval_round_count >= settings.plannerB_config.max_eval_rounds
+    is_final_tool_call = state.tool_call_count == settings.plannerB_config.max_tool_calls_per_round - 1
+    tools_exhausted = state.tool_call_count >= settings.plannerB_config.max_tool_calls_per_round
+
+    # Construct messages
+    messages = [
+        SystemMessage(content=PlannerB_BASE_DESIGNER_EVAL_SYSTEM_PROMPT),
+        HumanMessage(content=f"Context from Planner A:\n\n{state.base_context}"),
+        HumanMessage(content=f"Your previous eval request:\n\n{state.base_design_eval}") if state.base_design_eval else None,
+        HumanMessage(content=f"Design you should eval:\n\n{state.base_design}"),
+    ]
+    messages = [m for m in messages if m is not None] # just to filter out None messages
+    messages.extend(state.eval_message_history) # append previous messages ( tool call, too results,...)
+
+    # add round and tool call counts
+    final_directive = f"Eval Round {state.eval_round_count} out of {settings.plannerB_config.max_eval_rounds}.\n"
+    final_directive += f"Tool Call {state.tool_call_count} out of {settings.plannerB_config.max_tool_calls_per_round}.\n\n"
+
+    if is_final_round:
+            final_directive += """\
+    This is the final review round for this design. The designer will not get
+    another revision after this one, so focus only on genuine structural,
+    cross-task-breaking bugs — missing required interface fields,
+    contradicting assumptions between tasks, a cycle in the dependency graph.
+    Write these directly as your response, addressing every critical
+    structural issue you've found so the designer can fix all of them in this
+    one pass. Do not raise cosmetic, stylistic, or minor issues here.
+
+    If nothing structurally blocking remains, do not write feedback — call
+    submit_verdict with passed=True instead. This tool is used only when the
+    design is fully okay; if any real structural issue remains, just write it
+    as your response."""
+
+    if not tools_exhausted and is_final_tool_call:
+        final_directive += """\
+    You have one tool call remaining for this review. After this, you must
+    reach a conclusion using only the information you already have — no
+    further tool use is allowed. Use this last call only if it would resolve
+    a genuine structural, cross-task-breaking uncertainty; if what remains is
+    a minor or cosmetic doubt, treat it as an accepted risk instead.
+
+    Once this call resolves (or if you skip it), conclude the review: if a
+    real structural problem remains, write it directly as your response for
+    the designer to fix; if the design is fully okay, call submit_verdict
+    with passed=True."""
+
+    messages.append(HumanMessage(content=final_directive.strip()))
+
+    # setting up tools
+    tools = [web_search_tavily, rag_search_tool, validate_design_dag, submit_verdict]
+    tool_config = {
+        'search_depth': 'advanced',
+        'num_results': 1, # ! setting to 1 to avoid excessive results
+    }
+    extra_body = {
+        "chat_template_kwargs": {
+            "thinking": True,
+            "enable_thinking": True,
+            "thinking_budget": settings.plannerB_config.eval_thinking_budget,
+        }
+    }
+    # TODO: Upgrade to better models later.
+    llm = get_deepseek_v4_flash(extra_body=extra_body)
+    # llm = get_deepseek_v4_pro(extra_body=extra_body)
+
+    tools = [submit_verdict] if tools_exhausted else tools
+    llm = llm.bind_tools(tools)
+    response = await llm.ainvoke(
+        messages,
+        config={
+            "tags": ["planner-b", "base-designer-eval"],
+            "metadata": {"arxiv_id": state.paper_arxiv_id},
+        },
+    )
+
+    # Last verdict check
+    verdict_call = any(tc["name"] == "submit_verdict" for tc in response.tool_calls)
+
+    if verdict_call:
+        base_design_eval_pass = True
+        base_design_eval = state.base_design_eval  # unchanged, no feedback needed
+    elif response.tool_calls:
+        base_design_eval_pass = False
+        base_design_eval = state.base_design_eval  # still researching
+    else:
+        base_design_eval_pass = False
+        base_design_eval = response.content  # concluded fail, feedback given directly
+
+    # Note: when submit_verdict() is called, the state won't go through the tools node,
+    # We directly update the state (base_design_eval_pass = True) and then the router
+    # Will move us to next state. (the tool conditon in our custom router ignores tool calls with "submit_verdict" name)
+
+    # Worst case (design never passes before the round budget is exhausted):
+    # eval runs X times, designer runs X+1 times — the +1 is the final fix
+    # applied after the last eval verdict, which then skips straight to the
+    # formatter without another eval pass. If eval passes early, both counts
+    # are simply wherever the pass occurred.
+
+    return {
+        "base_design_eval": base_design_eval,
+        "base_design_eval_pass": base_design_eval_pass,
+        "tool_config": tool_config,
+        "eval_message_history": [response],
+        "tool_call_count": state.tool_call_count+1 if (response.tool_calls and not verdict_call) else state.tool_call_count,
+        "is_final_round": is_final_round,
+    }
+
+# TODO: only tested on light-LaTeX papers (Transformer). Before trusting on
+# denser-math papers, check "verbatim, no paraphrasing" still holds under
+# structured output. If not, consider a deterministic fallback for prose fields. 
+# Also add validate_formatted_design() (checks LLM's depends_on /
+# task names against extracted_dag) if a real mismatch ever shows up.
+async def plannerB_base_design_format(state: PlannerBBaseDesignerState):
+    logger = logging.LoggerAdapter(base_logger, extra={"arxiv_id": state.paper_arxiv_id, "graph": "plannerB"})
+    logger.info("🤖 Planner B - base design format")
+
+
+    extracted_dag = extract_design_dag(state.base_design)
+    execution_waves = get_execution_waves(extracted_dag)
+
+    extra_body = {
+        "chat_template_kwargs": {
+            "thinking": False,
+            "enable_thinking": False,
+        }
+    }
+    llm = get_deepseek_v4_flash(extra_body=extra_body, temperature=0.0) # NOTE: temperature set to 0.0 to avoid randomness
+    llm = llm.with_structured_output(schema=FormattedDesign)
+
+    response = await llm.ainvoke(
+        [
+            SystemMessage(content=PlannerB_LLM_FORMATTER_SYSTEM_PROMPT),
+            HumanMessage(content=f"Base Design: \n\n{state.base_design}"),
+        ],
+        config={
+            "tags": ["planner-b", "base-design-formatter"],
+            "metadata": {"arxiv_id": state.paper_arxiv_id},
+        },
+    )
+
+    return {
+        "formatted_design": response.model_dump(),
+        "design_dag_metadata": extracted_dag,
+        "execution_waves": execution_waves,
+    }

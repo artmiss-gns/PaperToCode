@@ -42,7 +42,7 @@ def query_db(query_text: str):
 
 
 def build_graph():
-    
+
     graph_builder = StateGraph(PlannerAState)
 
     # nodes
@@ -85,6 +85,7 @@ def main():
     print("\n" + "-" * 50)
 
 
+# TODO: Save each step of the system in a db
 
 if __name__ == '__main__':
     main()
