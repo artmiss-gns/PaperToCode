@@ -51,7 +51,7 @@ class PlannerBConfig(BaseModel):
     designer_thinking_budget_initial: int = 10000
     designer_thinking_budget_fix: int = 6000
     eval_thinking_budget: int = 5000
-
+    task_writer_thinking_budget: int = 5000
 
 class AppSettings(BaseSettings):
     """

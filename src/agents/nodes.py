@@ -16,6 +16,8 @@ from src.agents.prompts import (
     PlannerB_BASE_DESIGNER_SYSTEM_PROMPT,
     PlannerB_GAP_FILLER_SYNTHESIZER_SYSTEM_MESSAGE,
     PlannerB_LLM_FORMATTER_SYSTEM_PROMPT,
+    PlannerB_DETAILED_TASK_WRITER_SYSTEM_PROMPT,
+    PlannerB_DETAILED_TASK_WRITER_HUMAN_MESSAGE,
 )
 from src.agents.schemas import (
     FilterOutput,
@@ -28,6 +30,7 @@ from src.agents.state_schemas import (
     PlannerBBaseDesignerState,
     PlannerBGapFillerWorkerState,
     PlannerBState,
+    PlannerBTaskWriterState,
 )
 
 from src.agents.utils import extract_design_dag, get_execution_waves
@@ -40,6 +43,8 @@ from src.rag.rag_utils import format_heading, get_headings, get_unique_heading
 from src.rag.vectore_store import PaperRetriever
 
 base_logger = get_logger(__name__)
+
+# -------------------------------- Planner A --------------------------------
 
 def plannerA_context_generation(state: PlannerAState):
     logger = logging.LoggerAdapter(base_logger, extra={"arxiv_id": state.paper_arxiv_id, "graph": "plannerA"})
@@ -313,6 +318,11 @@ async def plannerB_gap_filler_synthesizer(state: PlannerBState):
 
 
 # -------- Designer
+# FIXME: Upgrade Planner B prompt to infer implicit ML engineering realities.
+# Currently, if Planner A correctly omits a standard component because the paper 
+# glossed over it (e.g., Attention Is All You Need omits the encoder padding mask entierly), 
+# Planner B blindly passes the design forward. It should find these gaps. Maybe Meta Prompting helps?
+
 async def plannerB_base_design(state: PlannerBBaseDesignerState):
     '''Design the base design.md for each individual task writer'''
     logger = logging.LoggerAdapter(base_logger, extra={"arxiv_id": state.paper_arxiv_id, "graph": "plannerB"})
@@ -515,3 +525,59 @@ async def plannerB_base_design_format(state: PlannerBBaseDesignerState):
         "design_dag_metadata": extracted_dag,
         "execution_waves": execution_waves,
     }
+
+# -------- Detailed Task writer
+
+async def plannerB_task_writer(state: PlannerBTaskWriterState):
+    '''Detailed Task Writer'''
+    logger = logging.LoggerAdapter(base_logger, extra={"arxiv_id": state.paper_arxiv_id, "graph": "plannerB"})
+    logger.info("🤖 Planner B - detailed task writer")
+    
+    human_message = PlannerB_DETAILED_TASK_WRITER_HUMAN_MESSAGE.format(
+        shared_task_context=state.shared_task_context,
+        dependency_context=state.dependency_interfaces,
+        task_name=state.task['name'],
+        task_description=state.task['description'],
+        task_paper_reference=state.task['paper_reference'],
+        task_inputs=state.task['inputs'],
+        task_outputs=state.task['outputs'],
+        task_reads_from_shared_conventions=state.task['reads_from_shared_conventions'],
+        task_check_condition=state.task['check_condition'],
+        task_open_questions=state.task['open_questions'],
+        task_notes_for_task_writer=state.task['notes_for_task_writer']
+    )
+
+    messages = [
+            SystemMessage(content=PlannerB_DETAILED_TASK_WRITER_SYSTEM_PROMPT),
+            HumanMessage(content=human_message),
+        ]
+
+    # extra_body = {
+    #     "chat_template_kwargs": {
+    #         "thinking": True,
+    #         "enable_thinking": True,
+    #         "thinking_budget": settings.plannerB_config.task_writer_thinking_budget,
+    #     }
+    # }
+    # llm = get_deepseek_v4_flash(extra_body=extra_body)
+
+    # NOTE: z-ai/glm-5.2 and sonnet 5 performed best, for later full version we can use z-ai/glm-5.2, its much cheaper than sonnet
+    from src.core.clients import get_openrouter_client
+    llm = get_openrouter_client(
+        # model='z-ai/glm-5.2',
+        model='nvidia/nemotron-3-ultra-550b-a55b:free',
+        reasoning_effort='high',
+        exclude_reasoning=False,
+        # reasoning_budget=4000,
+    )
+
+    task_name = state.task['name']
+    response = await llm.ainvoke(
+        messages,
+        config={
+            "tags": ["planner-b", "detailed-task-writer", task_name],
+            "metadata": {"arxiv_id": state.paper_arxiv_id, "task_name": task_name},
+        },
+    )
+
+    return {"task_detailed_spec_list": {task_name: response.content}}

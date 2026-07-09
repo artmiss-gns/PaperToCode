@@ -1,5 +1,6 @@
 import asyncio
 from functools import partial
+import json
 
 from dotenv import load_dotenv
 from langgraph.graph import END, START, StateGraph
@@ -13,14 +14,19 @@ from src.agents.nodes import (
     plannerB_gap_filler_synthesizer,
     plannerB_gap_filler_worker,
     plannerB_gap_finder,
+    plannerB_base_design_format,
+    plannerB_task_writer,
 )
 from src.agents.state_schemas import (
     PlannerBBaseDesignerState,
     PlannerBGapFillerWorkerState,
     PlannerBState,
+    PlannerBTaskWriterState,
 )
+
+
 from src.agents.tools import rag_search_tool, validate_design_dag, web_search_tavily, submit_verdict
-from src.core.clients import _close_qdrant_client, get_deepseek_v4_flash
+from src.core.clients import _close_qdrant_client
 
 load_dotenv(override=True)
 
@@ -266,252 +272,6 @@ The model is auto-regressive: at each step, the decoder generates an output symb
 - **Decoding Procedure (Inference):** Standard decoding strategy (beam search, greedy decoding, or other search method) is not specified in the original paper. The paper states the model is auto-regressive and generates output "one element at a time," but leaves search strategy entirely to the practitioner. Downstream planner should select appropriate inference-time decoding method based on task requirements.
 """
 
-# def get_base_design() -> str:
-#     return r"""
-# ## Paper Summary
-# The Transformer is a sequence transduction model that replaces recurrence with stacked self‑attention and position‑wise feed‑forward networks. It follows an encoder‑decoder architecture where both stacks consist of \(N=6\) identical layers; each encoder layer has multi‑head self‑attention and a feed‑forward network, and each decoder layer adds a third encoder‑decoder attention sub‑layer. The model uses sinusoidal positional encodings, shared embedding/softmax weights, and residual connections with layer normalization, achieving state‑of‑the‑art translation quality with significantly more parallelism than recurrent models.
-
-# ## Shared Conventions
-# - **Hyperparameters** (fixed for all tasks):
-#   - \(d_{\text{model}} = 512\)
-#   - \(d_{ff} = 2048\)
-#   - \(h = 8\)
-#   - \(d_k = d_v = 64\)
-#   - \(N = 6\)
-#   - Embedding scaling factor: \(\sqrt{d_{\text{model}}}\)
-#   - Attention scaling factor: \(1 / \sqrt{d_k}\)
-# - **Weight sharing**:
-#   - A single weight matrix \(\mathbf{W}_{\text{embed}} \in \mathbb{R}^{V \times d_{\text{model}}}\) (where \(V\) is vocabulary size) is used for the source embedding, target embedding, and the pre‑softmax linear transformation (the latter uses the same matrix transposed: \(\mathbf{W}_{\text{embed}}^\mathsf{T}\)).
-# - **Tensor layout**: All sequence‑aware tensors use batch‑first shape: `(batch_size, seq_len, d_model)` unless noted otherwise.
-# - **Activation**: ReLU in position‑wise feed‑forward networks.
-# - **Normalisation**: LayerNorm (standard mean/variance normalisation with learnable affine parameters) applied as \(\text{LayerNorm}(x + \text{Sublayer}(x))\).
-# - **Positional encoding**: Sinusoidal, computed as described in the paper; encoding matrix shape `(max_seq_len, d_model)`.
-# - **Token handling**: Standard special tokens are assumed: `<pad>` (id 0), `<bos>` (id 1), `<eos>` (id 2). Padding is used in batched sequences; causal masking in the decoder prevents attention to future positions.
-
-# ## Assumptions Requiring Verification
-# 1. **Maximum sequence length** – The paper does not specify a maximum length for positional encodings. We assume a configurable `max_seq_len = 512` for training; inference may extrapolate to longer sequences using the sinusoidal formula.
-#    *Rationale*: Needed to produce a fixed‑size encoding table; 512 is a common default for translation tasks.
-#    *Affected tasks*: `positional_encoding`, `embedding_layer`, `encoder_layer`, `decoder_layer`, `transformer_model`.
-
-# 2. **Greedy decoding for inference** – The top‑level generation task uses greedy decoding (argmax at each step) rather than beam search.
-#    *Rationale*: The paper does not prescribe a specific decoding algorithm; greedy is the simplest default.
-#    *Affected tasks*: `transformer_model`.
-
-# 3. **Layer normalisation formula** – The paper does not detail LayerNorm; we assume the standard implementation (mean/variance with affine transform).
-#    *Rationale*: Common practice in modern Transformer implementations; without this assumption the sub‑layer residual behaviour is underspecified.
-#    *Affected tasks*: `encoder_layer`, `decoder_layer`.
-
-# 4. **Vocabulary and tokenisation** – The design assumes a fixed, known vocabulary size \(V\) and the existence of `<pad>`, `<bos>`, `<eos>` tokens.
-#    *Rationale*: Required for embedding and output projection tasks; the paper does not define these, but they are necessary for any concrete implementation.
-#    *Affected tasks*: `embedding_layer`, `output_projection`, `transformer_model`.
-
-# 5. **Training vs inference mode** – The design below focuses on the **inference** (auto‑regressive generation) system. All sub‑tasks are shared with training; training can use the same components with teacher forcing (no generation loop).
-#    *Rationale*: The paper’s “Usage Procedure” describes auto‑regressive generation. A separate training pipeline is out of scope for this design but can be built from the same tasks.
-#    *Affected tasks*: `transformer_model`.
-
-# ## Global I/O Contract
-# **Input**
-# - Source token IDs: integer tensor of shape `(batch_size, src_len)`.
-# - Start token ID (scalar, e.g. `<bos>`) – used only during inference.
-# - (Optional for training – not part of this design) Target token IDs: integer tensor of shape `(batch_size, tgt_len)`.
-
-# **Output**
-# - Generated token IDs: integer tensor of shape `(batch_size, max_output_len)` produced one token at a time in auto‑regressive fashion.
-# - (For a forward pass without generation) Logits/probabilities are not a top‑level output; the system as designed here ends with token IDs. The sub‑task `output_projection` can be used to obtain probabilities when needed.
-
-# ## Task List
-
-# ### Task 1
-# - **Name**: `scaled_dot_product_attention`
-# - **Description**: Computes the standard scaled dot‑product attention: \( \text{Attention}(Q, K, V) = \text{softmax}\left(\frac{QK^T}{\sqrt{d_k}}\right) V \). Optionally accepts an additive mask (set to \(-\infty\) before softmax) to prevent attention to certain positions.
-# - **Paper reference**: Section 3.2.1, Equation (1)
-# - **Inputs**:
-#   - `Q`: Tensor `(batch, seq_len_q, d_k)` – queries.
-#   - `K`: Tensor `(batch, seq_len_k, d_k)` – keys.
-#   - `V`: Tensor `(batch, seq_len_k, d_v)` – values.
-#   - `mask`: Optional tensor `(batch, seq_len_q, seq_len_k)` with `–inf` for masked positions.
-# - **Outputs**:
-#   - `attention_output`: Tensor `(batch, seq_len_q, d_v)` – weighted sum of values.
-#   - `attention_weights`: Tensor `(batch, seq_len_q, seq_len_k)` – softmax weights (useful for analysis, not required for forward pass).
-# - **Reads from shared conventions**: `d_k`, `d_v`, attention scaling factor \(1/\sqrt{d_k}\).
-# - **Depends on**: none
-# - **Check condition**: For a given Q, K, V with valid shapes, output has shape `(batch, q_len, d_v)`. The attention weights sum to 1 along the key dimension (within floating error). With a causal mask, positions \(j > i\) receive weight 0.
-# - **Open questions**: none
-# - **Notes for task writer**: Implement using batched matrix multiplication. Ensure numerical stability when masking.
-
-# ### Task 2
-# - **Name**: `multi_head_attention`
-# - **Description**: Projects Q, K, V \(h\) times with learned linear projections, applies `scaled_dot_product_attention` per head, concatenates results, and applies a final output projection.
-# - **Paper reference**: Section 3.2.2, Equations (2)–(3)
-# - **Inputs**:
-#   - `Q`: Tensor `(batch, seq_len_q, d_model)`
-#   - `K`: Tensor `(batch, seq_len_k, d_model)`
-#   - `V`: Tensor `(batch, seq_len_k, d_model)`
-#   - `mask`: Optional mask tensor (broadcastable to `(batch, h, seq_len_q, seq_len_k)` or `(batch, seq_len_q, seq_len_k)`)
-#   - `W_Q`, `W_K`, `W_V`: Per‑head projection matrices – either as a single tensor of shape `(h, d_model, d_k)` each or as `(d_model, h*d_k)` etc. (implementation choice).
-#   - `W_O`: Output projection matrix – shape `(h*d_v, d_model)`.
-# - **Outputs**:
-#   - `output`: Tensor `(batch, seq_len_q, d_model)` – result of multi‑head attention.
-# - **Reads from shared conventions**: `d_model`, `h`, `d_k`, `d_v`.
-# - **Depends on**: `scaled_dot_product_attention`
-# - **Check condition**: With \(h=1\) and identity projections, output equals `scaled_dot_product_attention(Q, K, V)`. Output shape is `(batch, q_len, d_model)`. Changing number of heads preserves output shape.
-# - **Open questions**: none
-# - **Notes for task writer**: The mask may need to be expanded from `(batch, q_len, k_len)` to `(batch, h, q_len, k_len)`. Handle the per‑head split and concatenation.
-
-# ### Task 3
-# - **Name**: `position_wise_feed_forward`
-# - **Description**: Applies two linear transformations with a ReLU activation in between, identically to each position in the sequence.
-# - **Paper reference**: Section 3.3, Equation (4)
-# - **Inputs**:
-#   - `x`: Tensor `(batch, seq_len, d_model)`
-#   - `W1`: Weight matrix `(d_model, d_ff)`
-#   - `b1`: Bias vector `(d_ff,)`
-#   - `W2`: Weight matrix `(d_ff, d_model)`
-#   - `b2`: Bias vector `(d_model,)`
-# - **Outputs**:
-#   - `output`: Tensor `(batch, seq_len, d_model)`
-# - **Reads from shared conventions**: `d_model`, `d_ff`.
-# - **Depends on**: none
-# - **Check condition**: For input `x`, output shape is `(batch, seq_len, d_model)`. If \(x\) is zeros, output equals \(b_2\) (with ReLU(\(b_1\)) applied first). The transformation is applied independently per position.
-# - **Open questions**: none
-# - **Notes for task writer**: No weight sharing between layers; each call receives its own parameters.
-
-# ### Task 4
-# - **Name**: `positional_encoding`
-# - **Description**: Generates the sinusoidal positional encoding matrix for positions up to `max_len`. Output can be added to token embeddings at the encoder and decoder inputs.
-# - **Paper reference**: Section 3.5, Equations (5)–(6)
-# - **Inputs**:
-#   - `max_len`: integer – maximum sequence length to pre‑compute.
-# - **Outputs**:
-#   - `pe`: Tensor `(max_len, d_model)` – positional encodings.
-# - **Reads from shared conventions**: `d_model`.
-# - **Depends on**: none
-# - **Check condition**: For all `pos < max_len` and dimension `i`, `pe[pos, i]` matches the sinusoidal formula (within floating error). Wavelengths form a geometric progression from \(2\pi\) to \(10000 \cdot 2\pi\).
-# - **Open questions**: none
-# - **Notes for task writer**: Compute once and cache. The encoding is additive, so shape matches embedding output.
-
-# ### Task 5
-# - **Name**: `embedding_layer`
-# - **Description**: Maps token IDs to \(d_{\text{model}}\)-dimensional vectors using a learned embedding matrix, then multiplies by \(\sqrt{d_{\text{model}}}\).
-# - **Paper reference**: Section 3.4 (Embeddings and Softmax)
-# - **Inputs**:
-#   - `token_ids`: integer tensor `(batch, seq_len)` – token indices.
-#   - `embed_weight`: weight matrix `(vocab_size, d_model)` – shared with `output_projection`.
-# - **Outputs**:
-#   - `embeddings`: Tensor `(batch, seq_len, d_model)` – scaled embeddings.
-# - **Reads from shared conventions**: `d_model`, embedding scaling factor \(\sqrt{d_{\text{model}}}\).
-# - **Depends on**: none
-# - **Check condition**: For input token IDs of shape `(batch, seq_len)`, output shape is `(batch, seq_len, d_model)`. The same token ID at different batch positions produces identical vectors. Output is the embedding times \(\sqrt{d_{\text{model}}}\).
-# - **Open questions**: none
-# - **Notes for task writer**: The weight matrix is shared with the output projection (see Shared Conventions). Use a `nn.Embedding`‑like lookup.
-
-# ### Task 6
-# - **Name**: `output_projection`
-# - **Description**: Applies a learned linear transformation (using the shared embedding weight transposed) to the decoder output, then a softmax to produce next‑token probabilities.
-# - **Paper reference**: Section 3.4 (Embeddings and Softmax)
-# - **Inputs**:
-#   - `decoder_output`: Tensor `(batch, seq_len, d_model)`
-#   - `embed_weight`: weight matrix `(vocab_size, d_model)` – shared with `embedding_layer` (used as \(\mathbf{W}_{\text{embed}}^\mathsf{T}\)).
-# - **Outputs**:
-#   - `log_probs`: Tensor `(batch, seq_len, vocab_size)` – log‑softmax (or probabilities) for each position.
-# - **Reads from shared conventions**: weight sharing (matrix is used transposed).
-# - **Depends on**: none (but shares parameters with `embedding_layer`)
-# - **Check condition**: Output shape `(batch, seq_len, vocab_size)`. Probabilities sum to 1 along the vocab dimension. The linear weight is exactly \(\mathbf{W}_{\text{embed}}^\mathsf{T}\) (the same matrix used in `embedding_layer`).
-# - **Open questions**: Should the task output logits (for training) or probabilities (for inference)? We produce log‑probabilities (log softmax) to support both; user can convert if needed.
-# - **Notes for task writer**: The linear transformation has no bias. The weight transpose may be performed implicitly.
-
-# ### Task 7
-# - **Name**: `encoder_layer`
-# - **Description**: A single encoder layer consisting of: (a) multi‑head self‑attention (Q, K, V from the same input) → residual + LayerNorm, (b) position‑wise feed‑forward → residual + LayerNorm.
-# - **Paper reference**: Section 3.1, Figures 1–2
-# - **Inputs**:
-#   - `x`: Tensor `(batch, seq_len, d_model)`
-#   - `self_attn_params`: Parameters for `multi_head_attention` (projection matrices).
-#   - `ff_params`: Parameters for `position_wise_feed_forward`.
-#   - `ln1_params`, `ln2_params`: LayerNorm affine parameters for the two sub‑layers.
-# - **Outputs**:
-#   - `output`: Tensor `(batch, seq_len, d_model)`
-# - **Reads from shared conventions**: `d_model`, LayerNorm convention (standard); uses `multi_head_attention` and `position_wise_feed_forward` as subroutines.
-# - **Depends on**: `multi_head_attention`, `position_wise_feed_forward`
-# - **Check condition**: Output shape matches input shape. With dropout disabled and suitable initialisation, output is close to input (residual connections dominate). The self‑attention uses mask = None (full bidirectional attention).
-# - **Open questions**: none
-# - **Notes for task writer**: LayerNorm is applied after adding the residual. Use the paper’s formulation: \(\text{LayerNorm}(x + \text{Sublayer}(x))\).
-
-# ### Task 8
-# - **Name**: `decoder_layer`
-# - **Description**: A single decoder layer: (a) masked multi‑head self‑attention → residual + LayerNorm, (b) multi‑head attention over encoder output (queries from decoder, keys/values from encoder) → residual + LayerNorm, (c) position‑wise feed‑forward → residual + LayerNorm.
-# - **Paper reference**: Section 3.1, Figures 1–2
-# - **Inputs**:
-#   - `x`: Tensor `(batch, tgt_len, d_model)` – decoder input.
-#   - `encoder_output`: Tensor `(batch, src_len, d_model)`
-#   - `self_attn_params`: Parameters for multi‑head self‑attention.
-#   - `cross_attn_params`: Parameters for encoder‑decoder attention.
-#   - `ff_params`: Parameters for feed‑forward.
-#   - `ln1_params`, `ln2_params`, `ln3_params`: LayerNorm parameters.
-#   - `self_attn_mask`: Causal mask for self‑attention (prevent attending to future positions).
-# - **Outputs**:
-#   - `output`: Tensor `(batch, tgt_len, d_model)`
-# - **Reads from shared conventions**: `d_model`, LayerNorm; subroutine conventions.
-# - **Depends on**: `multi_head_attention`, `position_wise_feed_forward`
-# - **Check condition**: Output shape matches input `x` shape. With causal mask, position \(i\) in the output does not depend on positions \(j > i\) in the input `x`. Cross‑attention uses no mask (encoder sequence is fully visible).
-# - **Open questions**: none
-# - **Notes for task writer**: The causal mask should be generated inside this task or passed; ensure appropriate broadcasting. The encoder‑decoder attention uses `Q` from decoder, `K` and `V` from encoder.
-
-# ### Task 9
-# - **Name**: `encoder_stack`
-# - **Description**: Stacks \(N=6\) identical `encoder_layer`s. The output of one layer is the input to the next. The final layer’s output is the encoder representation \(\mathbf{z}\).
-# - **Paper reference**: Section 3.1, “Encoder”
-# - **Inputs**:
-#   - `x`: Tensor `(batch, src_len, d_model)` – source embeddings with positional encodings added.
-#   - `layer_params_list`: List of length \(N\), each element contains the parameters for one `encoder_layer` (attention, feed‑forward, layer norms).
-# - **Outputs**:
-#   - `encoder_output`: Tensor `(batch, src_len, d_model)`
-# - **Reads from shared conventions**: \(N = 6\), `d_model`.
-# - **Depends on**: `encoder_layer`
-# - **Check condition**: Output shape is `(batch, src_len, d_model)`. For \(N=0\) (trivial stack), output equals input. When all layers are identity (pass‑through parameters), output ≈ input + residual contributions.
-# - **Open questions**: none
-# - **Notes for task writer**: Apply layers sequentially. Each layer has independent parameters.
-
-# ### Task 10
-# - **Name**: `decoder_stack`
-# - **Description**: Stacks \(N=6\) identical `decoder_layer`s, feeding the encoder output into each layer’s cross‑attention. The final layer’s output is used to produce token probabilities.
-# - **Paper reference**: Section 3.1, “Decoder”
-# - **Inputs**:
-#   - `x`: Tensor `(batch, tgt_len, d_model)` – target embeddings (with positional encodings added and auto‑regressive shift).
-#   - `encoder_output`: Tensor `(batch, src_len, d_model)`
-#   - `layer_params_list`: List of length \(N\), each element contains the parameters for one `decoder_layer`.
-#   - `self_attn_causal_mask`: causal mask for the entire stack (same mask for all layers, based on `tgt_len`).
-# - **Outputs**:
-#   - `decoder_output`: Tensor `(batch, tgt_len, d_model)`
-# - **Reads from shared conventions**: \(N = 6\), `d_model`.
-# - **Depends on**: `decoder_layer` (also implicitly on `encoder_stack` because `encoder_output` comes from it, but the dependency is data‑flow only, not a task dependency; `decoder_stack` does not call `encoder_stack` directly).
-# - **Check condition**: Output shape is `(batch, tgt_len, d_model)`. For a trivial decoder (single layer with identity attention), output ≈ input. The final output can be used by `output_projection`.
-# - **Open questions**: none
-# - **Notes for task writer**: The causal mask is computed once for the given `tgt_len` and reused per layer. The encoder output does not change during the autoregressive generation; cache it.
-
-# ### Task 11
-# - **Name**: `transformer_model`
-# - **Description**: Full inference‑mode Transformer. Applies source embedding + positional encoding → `encoder_stack` → then runs an autoregressive loop: for each new token, embed the current target prefix, add positional encoding, run `decoder_stack` with the cached encoder output, apply `output_projection`, and sample (greedy argmax) the next token. Stops when `<eos>` is produced or a maximum generation length is reached.
-# - **Paper reference**: Data flow, Section 3.1; auto‑regressive description.
-# - **Inputs**:
-#   - `source_ids`: Integer tensor `(batch, src_len)` – source token IDs.
-#   - `start_token_id`: Integer – `<bos>` token ID.
-#   - `max_gen_len`: Integer – maximum number of tokens to generate.
-#   - `model_params`: Collection of all parameters (embedding weight, source & target positional encoding, encoder & decoder stack parameters, output projection weight).
-# - **Outputs**:
-#   - `output_ids`: Integer tensor `(batch, actual_gen_len)` – generated token IDs (padded to `max_gen_len` or truncated at `<eos>`).
-# - **Reads from shared conventions**: All hyperparameters, weight sharing convention, tensor shapes.
-# - **Depends on**: `embedding_layer`, `positional_encoding`, `encoder_stack`, `decoder_stack`, `output_projection`
-# - **Check condition**: Output shape `(batch, <= max_gen_len)`. The output tokens form a plausible sequence (identity‑preserving: if `source_ids` contains a known translation pattern, output should match). The decoder self‑attention mask prevents future token leakage. The generation loop correctly caches encoder output.
-# - **Open questions**:
-#   - Should the task handle batching with variable‑length source sequences? (Assume padding with `<pad>` and a corresponding encoder‑attention mask.)
-#   - What is the exact termination condition? We assume stopping at `<eos>` for each sequence independently.
-#   - Is teacher‑forced forward (training) a separate task? (Yes; we leave it out of this design.)
-# - **Notes for task writer**: Use a while loop over `max_gen_len` steps. At each step, `decoder_stack` receives the entire generated prefix (not just the last token) because the decoder uses full self‑attention with a causal mask. The encoder output is computed once and cached. Pad the output batch to the same length; handle `<eos>` termination per batch element.
-
-# ## Task Update Log
-# (none yet)
-# """
 
 def get_base_design():
     return r"""
@@ -901,8 +661,8 @@ async def plannerB_design():
 
 # ------ Strcutred output formatter
 
-async def test():
-    from src.agents.nodes import plannerB_base_design_format
+async def base_design_structured_output_formatter():
+    import json
 
     paper_arxiv_id = '1706.03762'
     state = PlannerBBaseDesignerState(
@@ -911,14 +671,96 @@ async def test():
         base_design=get_base_design(),
     )
 
-    formatted_design = await plannerB_base_design_format(state)
-    print(formatted_design)
+    design = await plannerB_base_design_format(state)
+
+    formatted_design = design["formatted_design"]
+    with open("formatted_design.json", "w") as f:
+        json.dump(formatted_design, f, indent=4)
 
 
+    print(design)
+
+# ------ Task Writer
+def dispatch_task_writer_workers(state: PlannerBBaseDesignerState):
+    formatted_design = state.formatted_design
+    tasks:dict = formatted_design['tasks']
+
+    send_commands = []
+    for task_name in list(tasks.keys()):
+        task = tasks[task_name]
+
+        shared_task_context = "## Paper Summary:\n" + formatted_design['paper_summary'] + '\n\n'
+        shared_task_context += "## Shared Conventions:\n" + formatted_design['shared_conventions'] + '\n\n'
+        shared_task_context += "## Paper Gloabal I/O:\n" + formatted_design['global_io_contract'] + '\n\n'
+        shared_task_context += "## Paper Assumptions:\n" + '\n'.join([assumption.get('text', "") for assumption in formatted_design['assumptions']]) + '\n\n'
+
+        dependencies = ""
+        for dp in task['depends_on']:
+            dependencies += "## " + (formatted_design['tasks'][dp]['name']) + '\n'
+            dependencies += ('## Task Description:\n' + formatted_design['tasks'][dp]['description']) + '\n'
+            dependencies += ('## Task Outputs:\n' + formatted_design['tasks'][dp]['outputs'])
+            dependencies += '\n\n'       
+
+        task_writer_state = PlannerBTaskWriterState(
+            paper_arxiv_id=state.paper_arxiv_id,
+            task=task,
+            shared_task_context=shared_task_context,
+            dependency_interfaces=dependencies,
+        )
+
+        send_commands.append(Send("PlannerB_task_writer_subgraph", task_writer_state))
+
+    return send_commands
+
+
+
+async def detailed_task_writer():
+
+    # task writer subgraph
+    subgraph_builder = StateGraph(PlannerBTaskWriterState)
+    subgraph_builder.add_node('task_writer', plannerB_task_writer)
+    subgraph_builder.add_edge(START, 'task_writer')
+    subgraph_builder.add_edge('task_writer', END)
+    task_writer_subgraph = subgraph_builder.compile()
+
+    # main graph
+    graph_builder = StateGraph(PlannerBBaseDesignerState)
+    graph_builder.add_node('PlannerB_task_writer_subgraph', task_writer_subgraph)
+    graph_builder.add_conditional_edges(
+        START,
+        dispatch_task_writer_workers,
+        [END, 'PlannerB_task_writer_subgraph']
+    )
+    graph_builder.add_edge('PlannerB_task_writer_subgraph', END)
+
+    graph = graph_builder.compile()
+
+    try:
+        png_bytes = graph.get_graph().draw_mermaid_png()
+        with open("graph_structure.png", "wb") as f:
+            f.write(png_bytes)
+        print("Graph successfully saved to graph_structure.png!")
+    except Exception as e:
+        print(f"Could not generate PNG: {e}")
+
+    paper_arxiv_id = '1706.03762'
+    # should come from the previous step, but we load it for now.
+    with open('formatted_design.json', 'r') as f:
+        formatted_design = json.load(f)
+    state = PlannerBBaseDesignerState(
+        paper_arxiv_id=paper_arxiv_id,
+        base_context=get_context(),
+        base_design=get_base_design(),
+        formatted_design=formatted_design,
+    )
+
+    response = await graph.ainvoke(state)
+    return response
 
 if __name__ == "__main__":
 
     _close_qdrant_client() # Run once immediately to ensure no lingering client
     # asyncio.run(plannerB_design())
+    # asyncio.run(test())
 
-    asyncio.run(test())
+    asyncio.run(detailed_task_writer())

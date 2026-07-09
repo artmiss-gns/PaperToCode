@@ -32,7 +32,7 @@ class PlannerBGapFillerWorkerState(BaseModel):
     # so that the parent can merge results from multiple workers via reducer
 
 class PlannerBBaseDesignerState(BaseModel):
-    paper_arxiv_id: str
+    paper_arxiv_id: Annotated[str, lambda left, right: left if left else right] # the annotation is added to prevent collision when running subgraphs. It basically says keep whatever value you have.
     base_context: str # planner A context
     base_design: str = ""
     base_design_eval: str = ""
@@ -53,3 +53,14 @@ class PlannerBBaseDesignerState(BaseModel):
     formatted_design: dict[str, Any] = Field(default_factory=dict)
     design_dag_metadata: dict[str, list[str]] = Field(default_factory=dict)
     execution_waves: list[list[str]] = Field(default_factory=list)
+
+    # Detailed Tasks list
+    task_detailed_spec_list: Annotated[dict[str, str], lambda existing, new: {**existing, **new}] = Field(default_factory=dict) # {'task_name': details}
+
+
+class PlannerBTaskWriterState(BaseModel):
+    paper_arxiv_id: str
+    task: dict                  # full TaskSpec for THIS task
+    shared_task_context: str    # paper_summary + shared_conventions + global_io_contract + assumptions, joined
+    dependency_interfaces: str  # name, description, outputs
+    task_detailed_spec_list: list[str] = Field(default_factory=list) # output, filled by the node / SHOULD BE THE SAME NAME AS IT'S PARRENT NODE REDUCER FIELD
