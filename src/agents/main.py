@@ -1,6 +1,7 @@
 import asyncio
 from functools import partial
 import json
+import logging
 
 from dotenv import load_dotenv
 from langgraph.graph import END, START, StateGraph
@@ -11,10 +12,10 @@ from src.agents.nodes import (
     plannerB_base_design,
     plannerB_base_design_eval,
     plannerB_base_design_format,
+    plannerB_base_design_format,
     plannerB_gap_filler_synthesizer,
     plannerB_gap_filler_worker,
     plannerB_gap_finder,
-    plannerB_base_design_format,
     plannerB_task_writer,
 )
 from src.agents.state_schemas import (
@@ -23,12 +24,19 @@ from src.agents.state_schemas import (
     PlannerBState,
     PlannerBTaskWriterState,
 )
-
-
-from src.agents.tools import rag_search_tool, validate_design_dag, web_search_tavily, submit_verdict
+from src.agents.tools import (
+    rag_search_tool,
+    submit_verdict,
+    validate_design_dag,
+    web_search_tavily,
+)
+from src.agents.utils import extract_interface_section
 from src.core.clients import _close_qdrant_client
+from src.core.logger import get_logger
 
 load_dotenv(override=True)
+base_logger = get_logger(__name__)
+
 
 def get_context() -> str:
     return r"""
@@ -658,7 +666,6 @@ async def plannerB_design():
     print(result)
 
 
-
 # ------ Strcutred output formatter
 
 async def base_design_structured_output_formatter():
@@ -681,12 +688,20 @@ async def base_design_structured_output_formatter():
     print(design)
 
 # ------ Task Writer
-def dispatch_task_writer_workers(state: PlannerBBaseDesignerState):
-    formatted_design = state.formatted_design
-    tasks:dict = formatted_design['tasks']
 
+def dispatch_task_writer_workers(state: PlannerBBaseDesignerState):
+    logger = logging.LoggerAdapter(base_logger, extra={"arxiv_id": state.paper_arxiv_id, "role": "dispatcher"})
+    if state.task_group_level >= len(state.execution_waves):
+        logger.info(f"route to END")
+        return "__end__"
+    
+    logger.info(f"Dispatching tasks level {state.task_group_level}")
+
+    current_level_tasks_name = state.execution_waves[state.task_group_level] # get the tasks for current level
+    formatted_design = state.formatted_design
+    tasks: dict = formatted_design['tasks']
     send_commands = []
-    for task_name in list(tasks.keys()):
+    for task_name in current_level_tasks_name:
         task = tasks[task_name]
 
         shared_task_context = "## Paper Summary:\n" + formatted_design['paper_summary'] + '\n\n'
@@ -696,10 +711,18 @@ def dispatch_task_writer_workers(state: PlannerBBaseDesignerState):
 
         dependencies = ""
         for dp in task['depends_on']:
-            dependencies += "## " + (formatted_design['tasks'][dp]['name']) + '\n'
-            dependencies += ('## Task Description:\n' + formatted_design['tasks'][dp]['description']) + '\n'
-            dependencies += ('## Task Outputs:\n' + formatted_design['tasks'][dp]['outputs'])
-            dependencies += '\n\n'       
+            dep_name = formatted_design['tasks'][dp]['name']
+            dependencies += "## " + dep_name + '\n'
+            dependencies += ('Task Description:\n' + formatted_design['tasks'][dp]['description']) + '\n'
+            dependencies += ('Task Outputs:\n' + formatted_design['tasks'][dp]['outputs']) + '\n'
+
+            # this part is taken from the detailed task written in the previous parallel run. (thats why we run the tasks in an order from DAG)
+            detailed_dependent_task = state.tasks_detailed_spec[dp]
+            interface_section = extract_interface_section(detailed_dependent_task, task_name=dep_name)
+            if interface_section:
+                dependencies += ('\n\nTask Interface (as implemented):\n' + interface_section) + '\n\n'
+            else:
+                dependencies += '\n'
 
         task_writer_state = PlannerBTaskWriterState(
             paper_arxiv_id=state.paper_arxiv_id,
@@ -710,28 +733,41 @@ def dispatch_task_writer_workers(state: PlannerBBaseDesignerState):
 
         send_commands.append(Send("PlannerB_task_writer_subgraph", task_writer_state))
 
+    if not send_commands: 
+        raise RuntimeError(f"⛔️ No tasks found!") 
     return send_commands
 
+
+def _dispatcher_node(state: PlannerBBaseDesignerState):
+    """
+    It just helps with routing to the task writer subgraph or the end
+    """
+    logger = logging.LoggerAdapter(base_logger, extra={"arxiv_id": state.paper_arxiv_id, "role": "dispatcher node"})
+    logger.info("_dispatcher_node")
+    return{'task_group_level': state.task_group_level+1}
 
 
 async def detailed_task_writer():
 
-    # task writer subgraph
+    # ------ task writer subgraph ------
     subgraph_builder = StateGraph(PlannerBTaskWriterState)
     subgraph_builder.add_node('task_writer', plannerB_task_writer)
     subgraph_builder.add_edge(START, 'task_writer')
     subgraph_builder.add_edge('task_writer', END)
     task_writer_subgraph = subgraph_builder.compile()
 
-    # main graph
+    # ------ main graph ------
     graph_builder = StateGraph(PlannerBBaseDesignerState)
     graph_builder.add_node('PlannerB_task_writer_subgraph', task_writer_subgraph)
+    graph_builder.add_node("dispatcher", _dispatcher_node)
+
+    graph_builder.add_edge(START, "dispatcher")
     graph_builder.add_conditional_edges(
-        START,
+        'dispatcher',
         dispatch_task_writer_workers,
         [END, 'PlannerB_task_writer_subgraph']
     )
-    graph_builder.add_edge('PlannerB_task_writer_subgraph', END)
+    graph_builder.add_edge('PlannerB_task_writer_subgraph', 'dispatcher')
 
     graph = graph_builder.compile()
 
@@ -743,24 +779,42 @@ async def detailed_task_writer():
     except Exception as e:
         print(f"Could not generate PNG: {e}")
 
+
     paper_arxiv_id = '1706.03762'
     # should come from the previous step, but we load it for now.
-    with open('formatted_design.json', 'r') as f:
+    with open('.saved_content/formatted_design.json', 'r') as f:
         formatted_design = json.load(f)
     state = PlannerBBaseDesignerState(
         paper_arxiv_id=paper_arxiv_id,
         base_context=get_context(),
         base_design=get_base_design(),
         formatted_design=formatted_design,
+        design_dag_metadata={'positional_encoding': [], 'layer_normalization': [], 'feed_forward_network': [], 'multi_head_attention': [], 'token_embedding_and_projection': [], 'encoder_layer': ['multi_head_attention', 'feed_forward_network', 'layer_normalization'], 'decoder_layer': ['multi_head_attention', 'feed_forward_network', 'layer_normalization'], 'encoder': ['token_embedding_and_projection', 'positional_encoding', 'encoder_layer'], 'decoder': ['token_embedding_and_projection', 'positional_encoding', 'decoder_layer'], 'output_projection': ['token_embedding_and_projection'], 'transformer_forward': ['encoder', 'decoder', 'output_projection']},
+        execution_waves=[['positional_encoding', 'layer_normalization', 'feed_forward_network', 'multi_head_attention', 'token_embedding_and_projection'], ['encoder_layer', 'decoder_layer', 'output_projection'], ['encoder', 'decoder'], ['transformer_forward']],
     )
 
     response = await graph.ainvoke(state)
+
+    # saving all detailed tasks in file
+    tasks_detailed_spec = response.get("tasks_detailed_spec", {})
+
+    with open(".saved_content/task_details.md", "w", encoding="utf-8") as file:
+        file.write("# Detailed Task Specifications\n\n")
+        for task_name, spec in tasks_detailed_spec.items():
+            file.write(f"# Task: {task_name}\n")
+            file.write("=" * 80 + "\n")
+            file.write(spec)
+            file.write("\n\n" + "=" * 80 + "\n\n")
+
+    # saving as JSON to access each task individually
+    with open(".saved_content/task_details.json", "w", encoding="utf-8") as file:
+        json.dump(tasks_detailed_spec, file, indent=4)
+
+    print("Saved all detailed task specs to task_details.md and task_details.json")
+
     return response
 
 if __name__ == "__main__":
 
     _close_qdrant_client() # Run once immediately to ensure no lingering client
-    # asyncio.run(plannerB_design())
-    # asyncio.run(test())
-
     asyncio.run(detailed_task_writer())

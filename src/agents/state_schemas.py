@@ -55,12 +55,13 @@ class PlannerBBaseDesignerState(BaseModel):
     execution_waves: list[list[str]] = Field(default_factory=list)
 
     # Detailed Tasks list
-    task_detailed_spec_list: Annotated[dict[str, str], lambda existing, new: {**existing, **new}] = Field(default_factory=dict) # {'task_name': details}
-
+    tasks_detailed_spec: Annotated[dict[str, str], lambda existing, new: {**existing, **new}] = Field(default_factory=dict) # {'task_name': details}
+    # remaining_tasks: int
+    task_group_level: int = -1 # used for running dependent tasks parallel and in order based on DAG
 
 class PlannerBTaskWriterState(BaseModel):
     paper_arxiv_id: str
     task: dict                  # full TaskSpec for THIS task
     shared_task_context: str    # paper_summary + shared_conventions + global_io_contract + assumptions, joined
     dependency_interfaces: str  # name, description, outputs
-    task_detailed_spec_list: list[str] = Field(default_factory=list) # output, filled by the node / SHOULD BE THE SAME NAME AS IT'S PARRENT NODE REDUCER FIELD
+    tasks_detailed_spec: list[str] = Field(default_factory=list) # output, filled by the node / SHOULD BE THE SAME NAME AS IT'S PARRENT NODE REDUCER FIELD

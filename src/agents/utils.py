@@ -1,4 +1,5 @@
 import re
+import logging
 
 def extract_design_dag(design_md: str) -> dict[str, list[str]]:
     """
@@ -87,3 +88,29 @@ def get_execution_waves(dag: dict[str, list[str]]) -> list[list[str]]:
             deps.difference_update(ready_tasks)
 
     return execution_waves
+
+
+
+def extract_interface_section(task_detailed_spec: str, task_name: str = "") -> str:
+    """
+    Pulls the '## Interface' section out of a Task Writer's markdown output.
+    Relies on the prompt's output_format contract: '## Interface' is always
+    followed eventually by the next '## ' heading (or end of string).
+    """
+    logger = logging.getLogger(__name__)
+
+    match = re.search(
+        r"##\s*Interface\s*\n(.*?)(?=\n##\s|\Z)",
+        task_detailed_spec,
+        re.DOTALL | re.IGNORECASE,
+    )
+    if not match:
+        logger.warning(
+            "⚠️ Could not extract '## Interface' section for dependency task=%r. "
+            "Falling back to empty string — downstream task will not see this "
+            "dependency's exact signature. First 200 chars: %r",
+            task_name,
+            task_detailed_spec[:200],
+        )
+        return ""
+    return match.group(1).strip()

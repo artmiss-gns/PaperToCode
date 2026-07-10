@@ -580,4 +580,6 @@ async def plannerB_task_writer(state: PlannerBTaskWriterState):
         },
     )
 
-    return {"task_detailed_spec_list": {task_name: response.content}}
+    return {
+        "tasks_detailed_spec": {task_name: response.content},
+    }
