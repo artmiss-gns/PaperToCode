@@ -33,10 +33,10 @@ from src.agents.state_schemas import (
     PlannerBTaskWriterState,
 )
 
-from src.agents.utils import extract_design_dag, get_execution_waves
+from src.agents.utils import extract_design_dag, get_execution_waves, validate_design_dag
 
-from src.agents.tools import rag_search_tool, validate_design_dag, web_search_tavily, submit_verdict
-from src.core.clients import get_deepseek_v4_flash, get_deepseek_v4_pro
+from src.agents.tools import rag_search_tool, web_search_tavily, submit_verdict
+from src.core.clients import get_deepseek_v4_flash, get_openrouter_client
 from src.core.config import settings
 from src.core.logger import get_logger
 from src.rag.rag_utils import format_heading, get_headings, get_unique_heading
@@ -219,7 +219,13 @@ async def plannerB_gap_finder(state: PlannerBState):
         HumanMessage(content=human_message)
     ]
 
-    llm = get_deepseek_v4_flash()
+    # llm = get_deepseek_v4_flash()
+
+    # ! for some reason the DeepSeekChat client has some problems with structured output
+    llm = get_openrouter_client(
+        model="deepseek/deepseek-v4-flash",
+        exclude_reasoning=True,
+    )
     llm = llm.with_structured_output(schema=PlannerB_GlobalGapFillingOutput)
     response = await llm.ainvoke(
         message,
@@ -318,16 +324,17 @@ async def plannerB_gap_filler_synthesizer(state: PlannerBState):
 
 
 # -------- Designer
-# FIXME: Upgrade Planner B prompt to infer implicit ML engineering realities.
-# Currently, if Planner A correctly omits a standard component because the paper 
-# glossed over it (e.g., Attention Is All You Need omits the encoder padding mask entierly), 
-# Planner B blindly passes the design forward. It should find these gaps. Maybe Meta Prompting helps?
 
 async def plannerB_base_design(state: PlannerBBaseDesignerState):
     '''Design the base design.md for each individual task writer'''
+    # FIXME: Upgrade Planner B prompt to infer implicit ML engineering realities.
+    # Currently, if Planner A correctly omits a standard component because the paper
+    # glossed over it (e.g., Attention Is All You Need omits the encoder padding mask entierly),
+    # Planner B blindly passes the design forward. It should find these gaps. Maybe Meta Prompting helps?
     logger = logging.LoggerAdapter(base_logger, extra={"arxiv_id": state.paper_arxiv_id, "graph": "plannerB"})
-    logger.info("Planner B - Designing base design")
+    logger.info("🤖 Planner B - Designing base design")
 
+    # IDEA: Adding the first run huge thinking to the context of next runs
     if state.base_design_eval == "":
         # first run
         fix_mode = False
@@ -345,17 +352,37 @@ async def plannerB_base_design(state: PlannerBBaseDesignerState):
             HumanMessage(content=f"Eval result: {state.base_design_eval}"),
         ]
 
+    # TODO LATER: make the budget dynamic based on the paper difficulty
+    token_budget = (
+        settings.plannerB_config.designer_thinking_budget_fix
+        if fix_mode else
+        settings.plannerB_config.designer_thinking_budget_initial
+    )
+
     extra_body = {
         "chat_template_kwargs": {
             "thinking": True,
             "enable_thinking": True,
-            "thinking_budget": settings.plannerB_config.designer_thinking_budget_fix if fix_mode\
-                else settings.plannerB_config.designer_thinking_budget_initial, # TODO LATER: make the budget dynamic based on the paper difficulty
-        }
+            # "thinking_budget": token_budget,
+        },
+
+        # OpenRouter's official parameter to ensure reasoning tokens are included in the response
+        "reasoning": {
+            # "max_tokens": token_budget,
+            "exclude": False
+        },
+        "reasoning_effort": settings.plannerB_config.designer_reasoning_effort,
     }
     # TODO: Upgrade to better models later.
-    llm = get_deepseek_v4_flash(extra_body=extra_body)
-    # llm = get_deepseek_v4_pro(extra_body=extra_body)
+    # llm = get_deepseek_v4_flash(extra_body=extra_body, client='deepseek')
+
+    llm = get_openrouter_client(
+        # model='deepseek/deepseek-v4-flash',
+        model='z-ai/glm-5.2',
+        reasoning_effort='max',
+        extra_body=extra_body,
+    )
+
     response = await llm.ainvoke(
         messages,
         config={
@@ -372,24 +399,25 @@ async def plannerB_base_design(state: PlannerBBaseDesignerState):
     }
 
 
-# TODO: Use a different model family for evaluation than the one used for designing
-# CRITICAL: The model we use or the way we use does not catch all bugs. the current design has some bugs and the eval can't catch it
 async def plannerB_base_design_eval(state: PlannerBBaseDesignerState):
     '''Evaluates the base design.'''
+    # TODO: Use a different model family for evaluation than the one used for designing
+    # CRITICAL: The model we use or the way we use does not catch all bugs. the current design has some bugs and the eval can't catch it
     logger = logging.LoggerAdapter(base_logger, extra={"arxiv_id": state.paper_arxiv_id, "graph": "plannerB"})
-    logger.info(f"Planner B - Evaluating base design - Round {state.eval_round_count} out of {settings.plannerB_config.max_eval_rounds}")
+    logger.info(f"🤖 Planner B - Evaluating base design - Round {state.eval_round_count} out of {settings.plannerB_config.max_eval_rounds}")
     logger.info(f"Tool call count: {state.tool_call_count}")
 
     is_final_round = state.eval_round_count >= settings.plannerB_config.max_eval_rounds
-    is_final_tool_call = state.tool_call_count == settings.plannerB_config.max_tool_calls_per_round - 1
+    is_final_tool_call = state.tool_call_count >= settings.plannerB_config.max_tool_calls_per_round - 1
     tools_exhausted = state.tool_call_count >= settings.plannerB_config.max_tool_calls_per_round
 
     # Construct messages
     messages = [
         SystemMessage(content=PlannerB_BASE_DESIGNER_EVAL_SYSTEM_PROMPT),
         HumanMessage(content=f"Context from Planner A:\n\n{state.base_context}"),
-        HumanMessage(content=f"Your previous eval request:\n\n{state.base_design_eval}") if state.base_design_eval else None,
+        HumanMessage(content=f"Your previous eval feedback:\n\n{state.base_design_eval}") if state.base_design_eval else None,
         HumanMessage(content=f"Design you should eval:\n\n{state.base_design}"),
+        HumanMessage(content=f"DAG Validation Results:\n {validate_design_dag(state.base_design)}")
     ]
     messages = [m for m in messages if m is not None] # just to filter out None messages
     messages.extend(state.eval_message_history) # append previous messages ( tool call, too results,...)
@@ -429,21 +457,36 @@ async def plannerB_base_design_eval(state: PlannerBBaseDesignerState):
     messages.append(HumanMessage(content=final_directive.strip()))
 
     # setting up tools
-    tools = [web_search_tavily, rag_search_tool, validate_design_dag, submit_verdict]
+    tools = [web_search_tavily, rag_search_tool, submit_verdict]
     tool_config = {
         'search_depth': 'advanced',
         'num_results': 1, # ! setting to 1 to avoid excessive results
     }
+
     extra_body = {
         "chat_template_kwargs": {
             "thinking": True,
             "enable_thinking": True,
-            "thinking_budget": settings.plannerB_config.eval_thinking_budget,
-        }
+            # "thinking_budget": settings.plannerB_config.eval_thinking_budget,
+        },
+
+        # OpenRouter's official parameter to ensure reasoning tokens are included in the response
+        "reasoning": {
+            # "max_tokens": settings.plannerB_config.eval_thinking_budget,
+            "exclude": False
+        },
+        "reasoning_effort": settings.plannerB_config.eval_reasoning_effort,
     }
+
     # TODO: Upgrade to better models later.
-    llm = get_deepseek_v4_flash(extra_body=extra_body)
-    # llm = get_deepseek_v4_pro(extra_body=extra_body)
+    llm = get_deepseek_v4_flash(extra_body=extra_body, client='openai')
+
+    # llm = get_openrouter_client(
+    #     model='z-ai/glm-5.2',
+    #     # reasoning_budget=settings.plannerB_config.eval_thinking_budget,
+    #     reasoning_effort='max',
+    #     extra_body=extra_body,
+    # )
 
     tools = [submit_verdict] if tools_exhausted else tools
     llm = llm.bind_tools(tools)
@@ -483,16 +526,17 @@ async def plannerB_base_design_eval(state: PlannerBBaseDesignerState):
         "base_design_eval_pass": base_design_eval_pass,
         "tool_config": tool_config,
         "eval_message_history": [response],
-        "tool_call_count": state.tool_call_count+1 if (response.tool_calls and not verdict_call) else state.tool_call_count,
+        # "tool_call_count": state.tool_call_count+1 if (response.tool_calls and not verdict_call) else state.tool_call_count,
+        "tool_call_count": state.tool_call_count + len([tc for tc in response.tool_calls if tc["name"] != "submit_verdict"]),
         "is_final_round": is_final_round,
     }
 
-# TODO: only tested on light-LaTeX papers (Transformer). Before trusting on
-# denser-math papers, check "verbatim, no paraphrasing" still holds under
-# structured output. If not, consider a deterministic fallback for prose fields. 
-# Also add validate_formatted_design() (checks LLM's depends_on /
-# task names against extracted_dag) if a real mismatch ever shows up.
 async def plannerB_base_design_format(state: PlannerBBaseDesignerState):
+    # TODO: only tested on light-LaTeX papers (Transformer). Before trusting on
+    # denser-math papers, check "verbatim, no paraphrasing" still holds under
+    # structured output. If not, consider a deterministic fallback for prose fields.
+    # Also add validate_formatted_design() (checks LLM's depends_on /
+    # task names against extracted_dag) if a real mismatch ever shows up.
     logger = logging.LoggerAdapter(base_logger, extra={"arxiv_id": state.paper_arxiv_id, "graph": "plannerB"})
     logger.info("🤖 Planner B - base design format")
 
@@ -506,8 +550,14 @@ async def plannerB_base_design_format(state: PlannerBBaseDesignerState):
             "enable_thinking": False,
         }
     }
-    llm = get_deepseek_v4_flash(extra_body=extra_body, temperature=0.0) # NOTE: temperature set to 0.0 to avoid randomness
-    llm = llm.with_structured_output(schema=FormattedDesign)
+    llm = get_deepseek_v4_flash(extra_body=extra_body, temperature=0.0, client='deepseek') # NOTE: temperature set to 0.0 to avoid randomness
+    llm = llm.with_structured_output(schema=FormattedDesign, method="json_schema") # After switch to DeepSeekChat client, method='function_calling' doesn't work.
+
+    # llm = get_openrouter_client(
+    #     model='deepseek/deepseek-v4-flash',
+    #     exclude_reasoning=True,
+    #     temperature=0,
+    # ).with_structured_output(schema=FormattedDesign, method="json_schema")
 
     response = await llm.ainvoke(
         [
@@ -532,7 +582,7 @@ async def plannerB_task_writer(state: PlannerBTaskWriterState):
     '''Detailed Task Writer'''
     logger = logging.LoggerAdapter(base_logger, extra={"arxiv_id": state.paper_arxiv_id, "graph": "plannerB"})
     logger.info("🤖 Planner B - detailed task writer")
-    
+
     human_message = PlannerB_DETAILED_TASK_WRITER_HUMAN_MESSAGE.format(
         shared_task_context=state.shared_task_context,
         dependency_context=state.dependency_interfaces,
@@ -552,23 +602,28 @@ async def plannerB_task_writer(state: PlannerBTaskWriterState):
             HumanMessage(content=human_message),
         ]
 
-    # extra_body = {
-    #     "chat_template_kwargs": {
-    #         "thinking": True,
-    #         "enable_thinking": True,
-    #         "thinking_budget": settings.plannerB_config.task_writer_thinking_budget,
-    #     }
-    # }
-    # llm = get_deepseek_v4_flash(extra_body=extra_body)
+    extra_body = {
+        "chat_template_kwargs": {
+            "thinking": True,
+            "enable_thinking": True,
+            "thinking_budget": settings.plannerB_config.task_writer_thinking_budget,
+        },
+
+        # Use OpenRouter's official, normalized parameters
+        "reasoning": {
+            "thinking_budget": settings.plannerB_config.task_writer_thinking_budget,
+            "exclude": False  # Keeps reasoning tokens visible so ChatDeepSeek can read them
+            }
+        }
+    # llm = get_deepseek_v4_flash(extra_body=extra_body, client='deepseek')
 
     # NOTE: z-ai/glm-5.2 and sonnet 5 performed best, for later full version we can use z-ai/glm-5.2, its much cheaper than sonnet
-    from src.core.clients import get_openrouter_client
     llm = get_openrouter_client(
-        # model='z-ai/glm-5.2',
-        model='nvidia/nemotron-3-ultra-550b-a55b:free',
-        reasoning_effort='high',
+        model='z-ai/glm-5.2',
+        # model='nvidia/nemotron-3-ultra-550b-a55b:free',
+        # reasoning_budget=settings.plannerB_config.task_writer_thinking_budget,
+        reasoning_effort=settings.plannerB_config.task_writer_reasoning_effort,
         exclude_reasoning=False,
-        # reasoning_budget=4000,
     )
 
     task_name = state.task['name']

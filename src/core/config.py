@@ -46,12 +46,16 @@ class RAGConfig(BaseModel):
 
 
 class PlannerBConfig(BaseModel):
-    max_eval_rounds: int = 3
-    max_tool_calls_per_round: int = 4 # one of them is used for validate_dag, keep in mind.
-    designer_thinking_budget_initial: int = 10000
+    max_eval_rounds: int = 4
+    max_tool_calls_per_round: int = 3
+    designer_thinking_budget_initial: int = 15000
     designer_thinking_budget_fix: int = 6000
-    eval_thinking_budget: int = 5000
-    task_writer_thinking_budget: int = 5000
+    eval_thinking_budget: int = 12000
+    task_writer_thinking_budget: int = 12000
+
+    designer_reasoning_effort: str = "high" # the first run was in "max", so if performance dropped, make it "max"
+    eval_reasoning_effort: str = "max"
+    task_writer_reasoning_effort: str = "high"
 
 class AppSettings(BaseSettings):
     """

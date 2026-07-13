@@ -7,6 +7,8 @@ from langchain_deepseek import ChatDeepSeek
 import atexit
 import sys
 from typing import Literal, Optional
+import copy
+
 
 def _close_qdrant_client():
     """Gracefully closes the global Qdrant client before Python shuts down."""
@@ -47,7 +49,7 @@ def get_gemini_client():
     return genai.Client(api_key=settings.gemini_api_key)
 
 
-def get_deepseek_v4_flash(temperature=None, extra_body: dict = {}) -> ChatDeepSeek:
+def get_deepseek_v4_flash(temperature=None, extra_body: dict = {}, client: Literal['openai', 'deepseek'] = 'openai') -> ChatOpenAI | ChatDeepSeek:
     """
     Returns the base ChatDeepSeek client.
     """
@@ -61,43 +63,36 @@ def get_deepseek_v4_flash(temperature=None, extra_body: dict = {}) -> ChatDeepSe
         }
 
     extra_body["provider"] = {
-            "allow_fallbacks": True,
-            "order": ["baidu"],
-            # "sort": "throughput" 
+            "order": ["baidu", "gmicloud/fp8", "parasail/fp8"],
+            "sort": 'throughput',
+            "allow_fallbacks": False # ! this prevents from using other models that are not in the list above
         }
-    return ChatDeepSeek(
-        base_url="https://openrouter.ai/api/v1",
-        api_key=settings.openrouter_api_key,
-        model="deepseek/deepseek-v4-flash",
-        temperature=temperature,
-        extra_body=extra_body,
-    )
+
+    if client == 'deepseek':
+        return ChatDeepSeek(
+            base_url="https://openrouter.ai/api/v1",
+            api_key=settings.openrouter_api_key,
+            model="deepseek/deepseek-v4-flash",
+            temperature=temperature,
+            extra_body=extra_body,
+        )
     # NOTE: Updated to use ChatDeepSeek client instead of ChatOpenAI because ChatOpenAI doens't show reasoning content
 
-def get_deepseek_v4_pro(temperature=None, extra_body: Optional[dict] = None) -> ChatDeepSeek:
-    """
-    Returns the base ChatDeepSeek client.
-    """
-    if extra_body == {}:
-        extra_body = {
-            "chat_template_kwargs": {
-                "thinking": False,
-                "enable_thinking": False,
-            }
-        }
-    return ChatDeepSeek(
-        base_url="https://openrouter.ai/api/v1",
-        api_key=settings.openrouter_api_key,
-        model="deepseek/deepseek-v4-pro",
-        temperature=temperature,
-        extra_body=extra_body,
-    )
+    else:
+        return ChatOpenAI(
+            base_url="https://openrouter.ai/api/v1",
+            api_key=settings.openrouter_api_key,
+            model="deepseek/deepseek-v4-flash",
+            temperature=temperature,
+            extra_body=extra_body,
+        )
 
 
 # tencent/hy3:free
 # openai/gpt-oss-120b:free
 # poolside/laguna-m.1:free
 # nvidia/nemotron-3-ultra-550b-a55b:free
+# xiaomi/mimo-v2.5-pro
 def get_openrouter_client(
     model: str,
     temperature: Optional[float] = None,
@@ -109,14 +104,14 @@ def get_openrouter_client(
     timeout: Optional[float] = None,
     max_retries: Optional[int] = None,
     extra_body: Optional[dict] = None,
-) -> ChatOpenAI | ChatDeepSeek:
+) -> ChatOpenAI:
     """
     Returns a unified LangChain chat client configured for any model on OpenRouter.
     Uses ChatDeepSeek for DeepSeek models (to preserve reasoning_content)
     and ChatOpenAI for others.
     """
-    body = extra_body or {}
-    
+    body = copy.deepcopy(extra_body) if extra_body else {}
+
     if not body and reasoning_effort is None and reasoning_budget is None:
         body = {
             "chat_template_kwargs": {
@@ -135,7 +130,7 @@ def get_openrouter_client(
             reasoning_config["max_tokens"] = reasoning_budget
         if exclude_reasoning:
             reasoning_config["exclude"] = True
-            
+
         if reasoning_config:
             body["reasoning"] = reasoning_config
 
@@ -145,6 +140,15 @@ def get_openrouter_client(
             chat_template_kwargs.setdefault("thinking_budget", reasoning_budget)
             chat_template_kwargs.setdefault("thinking", True)
             chat_template_kwargs.setdefault("enable_thinking", True)
+
+    # Apply model defaults, allowing task-specific settings to take precedence
+    model_defaults = OPENROUTER_MODEL_DEFAULTS.get(model, {})
+    
+    # Merge extra_body defaults
+    default_extra_body = model_defaults.get("extra_body", {})
+    if default_extra_body:
+        merged_body = copy.deepcopy(default_extra_body)
+        body = _deep_update(merged_body, body)
 
     client_kwargs = {
         "base_url": "https://openrouter.ai/api/v1",
@@ -158,7 +162,35 @@ def get_openrouter_client(
         "extra_body": body,
     }
 
-    if "deepseek" in model.lower():
-        return ChatDeepSeek(**client_kwargs)
-        
     return ChatOpenAI(**client_kwargs)
+
+
+def _deep_update(d, u):
+    """Recursively update dictionary d with values from u."""
+    for k, v in u.items():
+        if isinstance(v, dict) and k in d and isinstance(d[k], dict):
+            _deep_update(d[k], v)
+        else:
+            d[k] = v
+    return d
+
+
+OPENROUTER_MODEL_DEFAULTS = {
+    "deepseek/deepseek-v4-flash": {
+        "extra_body": {
+            "provider": {
+                "order": ["baidu", "gmicloud/fp8", "parasail/fp8"],
+                "allow_fallbacks": True
+            }
+        }
+    },
+    "z-ai/glm-5.2": {
+        "extra_body": {
+            "provider": {
+                "order": ["baidu/fp8", "streamlake/fp8"],
+                "sort": "price",
+                "allow_fallbacks": True
+            }
+        }
+    }
+}

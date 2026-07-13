@@ -17,7 +17,7 @@ class PlannerBState(BaseModel):
     base_context: str
     gap_list: list[str] = Field(default_factory=list)
     filled_gaps_list: Annotated[list[str], operator.add] = Field(default_factory=list)
-    base_design: str
+    base_design: str = ""
 
 class PlannerBGapFillerWorkerState(BaseModel):
     '''This state is used to track the progress of a worker node fixing a gap'''
@@ -33,14 +33,14 @@ class PlannerBGapFillerWorkerState(BaseModel):
 
 class PlannerBBaseDesignerState(BaseModel):
     paper_arxiv_id: Annotated[str, lambda left, right: left if left else right] # the annotation is added to prevent collision when running subgraphs. It basically says keep whatever value you have.
-    base_context: str # planner A context
+    base_context: str # planner A gap filled ( at start, planner A context is given to it and the gaps are filled)
     base_design: str = ""
     base_design_eval: str = ""
     base_design_eval_pass: bool = False
     is_final_round: bool = False # when the maximum eval round is reached
     tool_config: dict = Field(default_factory=dict)
     eval_message_history: Annotated[list[BaseMessage], add_messages] = Field(default_factory=list)
-    # fix -> Re-added the `add_messages` reducer. Previously, omitting it caused
+    # the fix -> Re-added the `add_messages` reducer. Previously, omitting it caused
     # single ToolMessages to overwrite the entire history during tool loops
     # (causing Agent Amnesia and infinite loops). We now append safely during
     # evaluations and use `Overwrite([])` in the parent node to explicitly reset
