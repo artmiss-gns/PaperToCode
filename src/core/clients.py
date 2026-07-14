@@ -49,43 +49,41 @@ def get_gemini_client():
     return genai.Client(api_key=settings.gemini_api_key)
 
 
-def get_deepseek_v4_flash(temperature=None, extra_body: dict = {}, client: Literal['openai', 'deepseek'] = 'openai') -> ChatOpenAI | ChatDeepSeek:
+def get_deepseek_v4_flash(temperature=None, extra_body: dict = None, client: Literal['openai', 'deepseek'] = 'openai') -> ChatOpenAI | ChatDeepSeek:
     """
     Returns the base ChatDeepSeek client.
     """
+    model = "deepseek/deepseek-v4-flash"
+    body = copy.deepcopy(extra_body) if extra_body else {}
 
-    if extra_body == {}:
-        extra_body = {
+    if not body:
+        body = {
             "chat_template_kwargs": {
                 "thinking": False,
                 "enable_thinking": False,
             },
         }
 
-    extra_body["provider"] = {
-            "order": ["baidu", "gmicloud/fp8", "parasail/fp8"],
-            "sort": 'throughput',
-            "allow_fallbacks": False # ! this prevents from using other models that are not in the list above
-        }
+    # Apply model defaults, allowing task-specific settings to take precedence
+    model_defaults = OPENROUTER_MODEL_DEFAULTS.get(model, {})
+    default_extra_body = model_defaults.get("extra_body", {})
+    if default_extra_body:
+        merged_body = copy.deepcopy(default_extra_body)
+        body = _deep_update(merged_body, body)
+
+    client_kwargs = {
+        "base_url": "https://openrouter.ai/api/v1",
+        "api_key": settings.openrouter_api_key,
+        "model": model,
+        "temperature": temperature,
+        "extra_body": body,
+    }
 
     if client == 'deepseek':
-        return ChatDeepSeek(
-            base_url="https://openrouter.ai/api/v1",
-            api_key=settings.openrouter_api_key,
-            model="deepseek/deepseek-v4-flash",
-            temperature=temperature,
-            extra_body=extra_body,
-        )
+        return ChatDeepSeek(**client_kwargs)
     # NOTE: Updated to use ChatDeepSeek client instead of ChatOpenAI because ChatOpenAI doens't show reasoning content
-
     else:
-        return ChatOpenAI(
-            base_url="https://openrouter.ai/api/v1",
-            api_key=settings.openrouter_api_key,
-            model="deepseek/deepseek-v4-flash",
-            temperature=temperature,
-            extra_body=extra_body,
-        )
+        return ChatOpenAI(**client_kwargs)
 
 
 # tencent/hy3:free
@@ -180,7 +178,8 @@ OPENROUTER_MODEL_DEFAULTS = {
         "extra_body": {
             "provider": {
                 "order": ["baidu", "gmicloud/fp8", "parasail/fp8"],
-                "allow_fallbacks": True
+                "sort": "throughput",
+                "allow_fallbacks": False # ! this prevents from using other models that are not in the list above
             }
         }
     },

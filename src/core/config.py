@@ -57,6 +57,11 @@ class PlannerBConfig(BaseModel):
     eval_reasoning_effort: str = "max"
     task_writer_reasoning_effort: str = "high"
 
+    # task eval
+    task_eval_reasoning_budget: int = 5000 # deepseek v4 flash
+    task_eva_fix_reasoning_budget: int = 5000 # deepseek v4 flash
+    max_task_eval_rounds: int = 2
+
 class AppSettings(BaseSettings):
     """
     The root configuration object.

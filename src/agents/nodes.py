@@ -2,6 +2,7 @@ import logging
 import json
 import re
 
+from langchain.messages import AIMessage
 from langchain_core.messages import HumanMessage, SystemMessage, ToolMessage
 from langgraph.types import Overwrite
 
@@ -18,6 +19,8 @@ from src.agents.prompts import (
     PlannerB_LLM_FORMATTER_SYSTEM_PROMPT,
     PlannerB_DETAILED_TASK_WRITER_SYSTEM_PROMPT,
     PlannerB_DETAILED_TASK_WRITER_HUMAN_MESSAGE,
+    PlannerB_TASK_EVAL_SYSTEM_PROMPT,
+    PlannerB_TASK_EVAL_FIXER_SYSTEM_PROMPT,
 )
 from src.agents.schemas import (
     FilterOutput,
@@ -31,6 +34,7 @@ from src.agents.state_schemas import (
     PlannerBGapFillerWorkerState,
     PlannerBState,
     PlannerBTaskWriterState,
+    PlannerBTaskEvalState,
 )
 
 from src.agents.utils import extract_design_dag, get_execution_waves, validate_design_dag
@@ -379,7 +383,7 @@ async def plannerB_base_design(state: PlannerBBaseDesignerState):
     llm = get_openrouter_client(
         # model='deepseek/deepseek-v4-flash',
         model='z-ai/glm-5.2',
-        reasoning_effort='max',
+        reasoning_effort=settings.plannerB_config.designer_reasoning_effort,
         extra_body=extra_body,
     )
 
@@ -393,7 +397,7 @@ async def plannerB_base_design(state: PlannerBBaseDesignerState):
 
     return {
         "base_design": response.content,
-        "eval_message_history": Overwrite([]),  # Reset the eval message history for next run
+        "eval_message_history": Overwrite([]),  # Reset the eval message history for next run  # IDEA: Adding the previous fix request to history
         "eval_round_count": state.eval_round_count+1,
         "tool_call_count": 0 # Reset the tool call count for the next run
     }
@@ -484,7 +488,7 @@ async def plannerB_base_design_eval(state: PlannerBBaseDesignerState):
     # llm = get_openrouter_client(
     #     model='z-ai/glm-5.2',
     #     # reasoning_budget=settings.plannerB_config.eval_thinking_budget,
-    #     reasoning_effort='max',
+    #     reasoning_effort=settings.plannerB_config.eval_reasoning_effort,
     #     extra_body=extra_body,
     # )
 
@@ -550,8 +554,9 @@ async def plannerB_base_design_format(state: PlannerBBaseDesignerState):
             "enable_thinking": False,
         }
     }
-    llm = get_deepseek_v4_flash(extra_body=extra_body, temperature=0.0, client='deepseek') # NOTE: temperature set to 0.0 to avoid randomness
-    llm = llm.with_structured_output(schema=FormattedDesign, method="json_schema") # After switch to DeepSeekChat client, method='function_calling' doesn't work.
+    llm = get_deepseek_v4_flash(extra_body=extra_body, temperature=0.0, client='openai') # NOTE: temperature set to 0.0 to avoid randomness
+    llm = llm.with_structured_output(schema=FormattedDesign, method="json_schema")
+    # For DeepSeekChat client, method='function_calling' doesn't work. And overal, json_schema fits this task better
 
     # llm = get_openrouter_client(
     #     model='deepseek/deepseek-v4-flash',
@@ -638,3 +643,121 @@ async def plannerB_task_writer(state: PlannerBTaskWriterState):
     return {
         "tasks_detailed_spec": {task_name: response.content},
     }
+
+
+# -------- Detailed Task Eval
+
+async def plannerB_task_eval(state: PlannerBTaskEvalState):
+    # For now, we just check in-task checks
+    # TODO: Add corss-task check/eval
+
+    logger = logging.LoggerAdapter(base_logger, extra={"arxiv_id": state.paper_arxiv_id, "graph": "plannerB"})
+    logger.info(f"🤖 Planner B - Task Eval - Task: {state.tasks_names[state.current_task_index]} - Round {state.task_eval_round_count} out of {settings.plannerB_config.max_task_eval_rounds}")
+
+    is_final_round = state.task_eval_round_count >= settings.plannerB_config.max_task_eval_rounds # final round for the current task, not all tasks
+
+    task_name = state.tasks_names[state.current_task_index] # the eval always read from by `current_task_index`, this value is updated when submit_verdict is called ore max_task_eval_rounds exceeds.
+    task = state.tasks_detailed_spec[task_name]
+    task_context = f"# {task_name}\n\n{task}"
+
+    # Construct messages
+    messages = [
+        SystemMessage(content=PlannerB_TASK_EVAL_SYSTEM_PROMPT),
+        HumanMessage(content=f"The task you should check:\n\n{task_context}"),
+        *state.task_eval_message_history,
+    ]
+
+    final_directive = f"Eval Round {state.task_eval_round_count} out of {settings.plannerB_config.max_task_eval_rounds}.\n"
+    if is_final_round:
+        final_directive += "This is the final review round. Do whatever important check left. If no check left and we are okay, call submit_verdict tool."
+    messages.append(HumanMessage(content=final_directive.strip()))
+
+    llm = get_openrouter_client(
+        model="deepseek/deepseek-v4-flash",
+        # model='z-ai/glm-5.2',
+        exclude_reasoning=False,
+        reasoning_budget=settings.plannerB_config.eval_thinking_budget,
+    )
+
+    tools = [submit_verdict]
+    llm = llm.bind_tools(tools)
+    response = await llm.ainvoke(
+        messages,
+        config={
+            "tags": ["planner-b", "task-eval", task_name],
+            "metadata": {"arxiv_id": state.paper_arxiv_id, "task_name": task_name},
+        },
+    )
+
+    # check if the llm called submit_verdict
+    verdict_call = any(tc["name"] == "submit_verdict" for tc in response.tool_calls)
+
+    if verdict_call:
+        task_eval_pass = True
+        task_eval = state.task_eval  # unchanged, no feedback needed
+        current_task_index = state.current_task_index+1
+        task_eval_round_count = 0 # reset for next task
+        task_eval_message_history = Overwrite([]) # reseting the message history
+    elif (state.task_eval_round_count >= settings.plannerB_config.max_task_eval_rounds) and (not verdict_call):
+        logger.info("⚠️ Max task eval rounds reached! The agent didn't call the submit_verdict tool, manually setting task_eval_pass = True")
+        task_eval_pass = True
+        task_eval = state.task_eval  # unchanged, no feedback needed
+        current_task_index = state.current_task_index+1
+        task_eval_round_count = 0
+        task_eval_message_history = Overwrite([]) # reseting the message history
+    else:
+        # Fixer should fix the bug
+        task_eval_pass = False
+        task_eval = response.content  # concluded fail, feedback given directly
+        current_task_index = state.current_task_index # No change
+        task_eval_message_history = [response]
+        task_eval_round_count = state.task_eval_round_count # no change
+
+    return {
+        "task_eval": task_eval,
+        "task_eval_pass": task_eval_pass,
+        "task_eval_message_history": task_eval_message_history,
+        "is_task_eval_final_round": is_final_round,
+        "current_task_index": current_task_index,
+        "task_eval_round_count": task_eval_round_count
+    }
+
+
+async def plannerB_task_eval_fixer(state: PlannerBTaskEvalState):
+    """Fixes the fix stated by task eval node"""
+    logger = logging.LoggerAdapter(base_logger, extra={"arxiv_id": state.paper_arxiv_id, "graph": "plannerB"})
+    logger.info(f"🤖 Planner B - Task Eval Fixer - Task: {state.tasks_names[state.current_task_index]} - Round {state.task_eval_round_count} out of {settings.plannerB_config.max_task_eval_rounds}")
+
+    task_name = state.tasks_names[state.current_task_index]
+    task = state.tasks_detailed_spec[task_name]
+    task_context = f"# {task_name}\n\n{task}"
+
+    messages = [
+        SystemMessage(content=PlannerB_TASK_EVAL_FIXER_SYSTEM_PROMPT),
+        HumanMessage(content=f"Task:\n{task_context}"),
+        HumanMessage(content=f"Eval Fix Request:\n{state.task_eval}"),
+    ]
+
+    llm = get_openrouter_client(
+        model='deepseek/deepseek-v4-flash',
+        # model='z-ai/glm-5.2',
+        exclude_reasoning=False,
+        reasoning_budget=settings.plannerB_config.task_eva_fix_reasoning_budget,
+    )
+
+    response = await llm.ainvoke(
+        messages,
+        config={
+            "tags": ["planner-b", "task-eval-fixer", task_name],
+            "metadata": {"arxiv_id": state.paper_arxiv_id, "task_name": task_name},
+        },
+    )
+
+    return {
+        "tasks_detailed_spec": {task_name: response.content},
+        "task_eval_message_history": Overwrite([
+            HumanMessage(content=f"The spec has been updated based on your previous feedback:\n{state.task_eval}\n\nPlease review the updated task.")
+        ]),
+        "task_eval_round_count": state.task_eval_round_count+1,
+    }
+

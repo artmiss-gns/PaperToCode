@@ -19,6 +19,8 @@ from src.agents.nodes import (
     plannerB_gap_filler_worker,
     plannerB_gap_finder,
     plannerB_task_writer,
+    plannerB_task_eval,
+    plannerB_task_eval_fixer,
 )
 from src.agents.nodes import (
     plannerA_context_generation,
@@ -26,16 +28,20 @@ from src.agents.nodes import (
     plannerA_synthesizer,
 )
 from src.agents.state_schemas import (
+    PlannerAState,
     PlannerBBaseDesignerState,
     PlannerBGapFillerWorkerState,
     PlannerBState,
     PlannerBTaskWriterState,
-    PlannerAState,
+    PlannerBTaskEvalState,
 )
 from src.agents.tools import rag_search_tool, submit_verdict, web_search_tavily
-from src.agents.utils import extract_interface_section, ingest_paper
+from src.agents.utils import extract_section, ingest_paper
 from src.core.clients import _close_qdrant_client
 from src.core.logger import get_logger
+from src.core.config import settings
+import sys
+from pathlib import Path
 
 load_dotenv(override=True)
 base_logger = get_logger(__name__)
@@ -64,6 +70,10 @@ def get_design_dag_metadata():
 
 def get_execution_waves():
     with open('.saved_content/execution_waves.json', 'r', encoding='utf-8') as file:
+        return json.load(file)
+
+def get_detailed_tasks_json():
+    with open('.saved_content/task_details.json', 'r', encoding='utf-8') as file:
         return json.load(file)
 
 # -------------------- Planner A --------------------
@@ -295,23 +305,26 @@ async def plannerB_design():
 
     print(result)
 
-# ------ Strcutred output formatter
+# ------ Strcutred output formatter ( separate run )
 
 async def base_design_structured_output_formatter():
     import json
+
+    with open('.saved_content/base_design.md', 'r') as f:
+        base_context = f.read()
 
     paper_arxiv_id = '1706.03762'
     state = PlannerBBaseDesignerState(
         paper_arxiv_id=paper_arxiv_id,
         base_context=get_base_context(),
-        base_design=get_base_design(),
+        base_design=base_context,
     )
 
     design = await plannerB_base_design_format(state)
 
-    formatted_design = design["formatted_design"]
-    with open(".saved_content/formatted_design.json", "w") as f:
-        json.dump(formatted_design, f, indent=4)
+    # formatted_design = design["formatted_design"]
+    # with open(".saved_content/formatted_design.json", "w") as f:
+    #     json.dump(formatted_design, f, indent=4)
 
 
 # ------ Task Writer
@@ -323,44 +336,44 @@ def dispatch_task_writer_workers(state: PlannerBBaseDesignerState):
         return "__end__"
 
     logger.info(f"Dispatching tasks level {state.task_group_level}")
-
-    current_level_tasks_name = state.execution_waves[state.task_group_level] # get the tasks for current level
+    current_level_tasks_name = state.execution_waves[state.task_group_level]  # get the tasks for current level
     formatted_design = state.formatted_design
     tasks: dict = formatted_design['tasks']
     send_commands = []
     for task_name in current_level_tasks_name:
         task = tasks[task_name]
-
         shared_task_context = "## Paper Summary:\n" + formatted_design['paper_summary'] + '\n\n'
         shared_task_context += "## Shared Conventions:\n" + formatted_design['shared_conventions'] + '\n\n'
         shared_task_context += "## Paper Gloabal I/O:\n" + formatted_design['global_io_contract'] + '\n\n'
         shared_task_context += "## Paper Assumptions:\n" + '\n'.join([assumption.get('text', "") for assumption in formatted_design['assumptions']]) + '\n\n'
-
         dependencies = ""
         for dp in task['depends_on']:
-            # IDEA: Why not giveing it the full detaield task as context? Its not that huge!?
             dep_name = formatted_design['tasks'][dp]['name']
             dependencies += "## " + dep_name + '\n'
             dependencies += ('Task Description:\n' + formatted_design['tasks'][dp]['description']) + '\n'
             dependencies += ('Task Outputs:\n' + formatted_design['tasks'][dp]['outputs']) + '\n'
-
-            # this part is taken from the detailed task written in the previous parallel run. (thats why we run the tasks in an order from DAG)
+ 
+            # Full detailed spec written in a previous wave (DAG order guarantees this exists before a dependent task is dispatched).
             detailed_dependent_task = state.tasks_detailed_spec[dp]
-            interface_section = extract_interface_section(detailed_dependent_task, task_name=dep_name)
-            if interface_section:
-                dependencies += ('\n\nTask Interface (as implemented):\n' + interface_section) + '\n\n'
-            else:
-                dependencies += '\n'
-
+ 
+            for section_name, label in [
+                ("Interface", "Task Interface (as implemented)"),
+                ("Algorithm", "Task Algorithm (as implemented)"),
+                ("Numerical Behavior", "Task Numerical Behavior (as implemented)"),
+            ]:
+                extracted = extract_section(detailed_dependent_task, section_name, task_name=dep_name)
+                if extracted:
+                    dependencies += f'\n\n{label}:\n{extracted}\n'
+ 
+            dependencies += '\n'
+ 
         task_writer_state = PlannerBTaskWriterState(
             paper_arxiv_id=state.paper_arxiv_id,
             task=task,
             shared_task_context=shared_task_context,
             dependency_interfaces=dependencies,
         )
-
         send_commands.append(Send("PlannerB_task_writer_subgraph", task_writer_state))
-
     if not send_commands:
         raise RuntimeError(f"⛔️ No tasks found!")
     return send_commands
@@ -429,8 +442,7 @@ async def detailed_task_writer():
     with open(".saved_content/task_details.md", "w", encoding="utf-8") as file:
         file.write("# Detailed Task Specifications\n\n")
         for task_name, spec in tasks_detailed_spec.items():
-            file.write(f"# Task: {task_name}\n")
-            file.write("=" * 80 + "\n")
+            file.write(f"# Task: {task_name}\n\n")
             file.write(spec)
             file.write("\n\n" + "=" * 80 + "\n\n")
 
@@ -443,58 +455,99 @@ async def detailed_task_writer():
     return response
 
 
-async def test():
-    graph_builder = StateGraph(state_schema=PlannerBBaseDesignerState)
-    tools = [web_search_tavily, rag_search_tool, submit_verdict] # ! Make sure this tool list matches the tool list used in the nodes
+# ------ Task Eval
 
-    graph_builder.add_node('base_designer', plannerB_base_design)
-    graph_builder.add_node('base_designer_eval', plannerB_base_design_eval)
-    graph_builder.add_node("tools", ToolNode(tools=tools, messages_key='eval_message_history'))
+def task_eval_router(state: PlannerBTaskEvalState):
+    logger = logging.LoggerAdapter(base_logger, extra={"arxiv_id": state.paper_arxiv_id, "role": "dispatcher"})
+    if (state.current_task_index >= len(state.tasks_names)):
+        # all tasks are evaled. Eval inremented current_task_index by one, and there is no more task left
+        return "__end__"
+    elif state.task_eval_pass:
+        # submit_verdict() is called. Moving to next task
+        return "task_eval"
+    return "task_eval_fixer"
 
-    graph_builder.add_edge(START, 'base_designer')
+async def task_eval(paper_arxiv_id):
+    graph_builder = StateGraph(PlannerBTaskEvalState)
+
+    # add nodes
+    graph_builder.add_node('task_eval', plannerB_task_eval)
+    graph_builder.add_node('task_eval_fixer', plannerB_task_eval_fixer)
+
+    # add edges
+    graph_builder.add_edge(START, 'task_eval')
     graph_builder.add_conditional_edges(
-        'base_designer',
-        base_design_route,
+        'task_eval',
+        task_eval_router,
         {
-            'base_designer_formatter': '__end__',
-            'base_designer_eval': 'base_designer_eval',
+            '__end__': '__end__',
+            'task_eval': 'task_eval',
+            'task_eval_fixer': 'task_eval_fixer',
         }
     )
-    graph_builder.add_conditional_edges(
-        'base_designer_eval',
-        base_design_eval_route,
-        {
-            'tools': 'tools',
-            'base_designer': 'base_designer',
-            'base_designer_formatter': '__end__',
-        }
-    )
-    graph_builder.add_edge("tools", "base_designer_eval")
+    graph_builder.add_edge('task_eval_fixer', 'task_eval')
 
     graph = graph_builder.compile()
 
     try:
+        function_name = sys._getframe().f_code.co_name
         png_bytes = graph.get_graph().draw_mermaid_png()
-        with open("graph_structure.png", "wb") as f:
+        with open(f".graphs/graph_structure_{function_name}.png", "wb") as f:
             f.write(png_bytes)
-        print("Graph successfully saved to graph_structure.png!")
+        print(f"Graph successfully saved to .graphs/graph_structure_{function_name}.png!")
     except Exception as e:
         print(f"Could not generate PNG: {e}")
 
-    paper_arxiv_id = '1706.03762'
-    state = PlannerBBaseDesignerState(
+    tasks_names = []
+    for wave in get_execution_waves():
+        tasks_names.extend(wave)
+
+
+    # test_tasks = tasks_names[-1:]
+    # state = PlannerBTaskEvalState(
+    #     paper_arxiv_id=paper_arxiv_id,
+    #     tasks_detailed_spec={k:v for k,v in get_detailed_tasks_json().items() if k in test_tasks},
+    #     tasks_names=test_tasks,
+    # )
+    
+    state = PlannerBTaskEvalState(
         paper_arxiv_id=paper_arxiv_id,
-        base_context=get_context(),
+        tasks_detailed_spec=get_detailed_tasks_json(),
+        tasks_names=tasks_names,
     )
 
-    result = await graph.ainvoke(state)
-    print(result)
+    response = await graph.ainvoke(state)
+
+    # saving all evaled tasks in file
+    tasks_detailed_spec = response.get("tasks_detailed_spec", {})
+    with open(".saved_content/task_details_evaled.md", "w", encoding="utf-8") as file:
+        file.write("# Detailed Task Specifications\n\n")
+        for task_name, spec in tasks_detailed_spec.items():
+            file.write(f"# Task: {task_name}\n\n")
+            file.write(spec)
+            file.write("\n\n" + "=" * 80 + "\n\n")
+
 
 if __name__ == "__main__":
+    # insure some folders exist
+    files_to_create = [
+        ".graphs/",
+        ".saved_content/"
+    ]
+    for file_path in files_to_create:
+        path = Path(file_path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+
+
     paper_arxiv_id = '1706.03762'
     _close_qdrant_client() # Run once immediately to ensure no lingering client
 
     # asyncio.run(plannerA(paper_arxiv_id=paper_arxiv_id))
     # asyncio.run(plannerB_gap_filler(paper_arxiv_id))
     # asyncio.run(plannerB_design())
-    asyncio.run(detailed_task_writer())
+    # asyncio.run(detailed_task_writer())
+
+    asyncio.run(task_eval(paper_arxiv_id))
+
+
+# TODO: Add explicit Error Handling

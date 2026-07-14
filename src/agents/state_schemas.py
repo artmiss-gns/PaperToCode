@@ -56,8 +56,10 @@ class PlannerBBaseDesignerState(BaseModel):
 
     # Detailed Tasks list
     tasks_detailed_spec: Annotated[dict[str, str], lambda existing, new: {**existing, **new}] = Field(default_factory=dict) # {'task_name': details}
-    # remaining_tasks: int
     task_group_level: int = -1 # used for running dependent tasks parallel and in order based on DAG
+
+
+    # FIXME: this state is having fileds that are unrelated to it. They should be moeved to a separate State and subgraph
 
 class PlannerBTaskWriterState(BaseModel):
     paper_arxiv_id: str
@@ -65,3 +67,17 @@ class PlannerBTaskWriterState(BaseModel):
     shared_task_context: str    # paper_summary + shared_conventions + global_io_contract + assumptions, joined
     dependency_interfaces: str  # name, description, outputs
     tasks_detailed_spec: list[str] = Field(default_factory=list) # output, filled by the node / SHOULD BE THE SAME NAME AS IT'S PARRENT NODE REDUCER FIELD
+
+
+class PlannerBTaskEvalState(BaseModel):
+    paper_arxiv_id: str
+    tasks_detailed_spec: Annotated[dict[str, str], lambda existing, new: {**existing, **new}] = Field(default_factory=dict) # {'task_name': details}
+
+    # Task eval fields
+    tasks_names: list[str] = Field(default_factory=list)
+    current_task_index: int = 0
+    task_eval: str = ""
+    task_eval_pass: bool = False
+    task_eval_message_history: Annotated[list[BaseMessage], add_messages] = Field(default_factory=list)
+    task_eval_round_count: int = 0
+    is_task_eval_final_round: bool = False
