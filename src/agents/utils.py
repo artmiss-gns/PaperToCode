@@ -124,29 +124,29 @@ def get_execution_waves(dag: dict[str, list[str]]) -> list[list[str]]:
 
 
 
-def extract_interface_section(task_detailed_spec: str, task_name: str = "") -> str:
+def extract_section(task_detailed_spec: str, section_name: str, task_name: str = "") -> str:
     """
-    Pulls the '## Interface' section out of a Task Writer's markdown output.
-    Relies on the prompt's output_format contract: '## Interface' is always
-    followed eventually by the next '## ' heading (or end of string).
+    Pulls a named '## <section_name>' section out of a Task Writer's markdown
+    output. Relies on the prompt's output_format contract: every section is
+    a '## ' heading, eventually followed by the next '## ' heading (or end
+    of string).
     """
     logger = logging.getLogger(__name__)
-
-    match = re.search(
-        r"##\s*Interface\s*\n(.*?)(?=\n##\s|\Z)",
-        task_detailed_spec,
-        re.DOTALL | re.IGNORECASE,
-    )
+    pattern = rf"##\s*{re.escape(section_name)}\s*\n(.*?)(?=\n##\s|\Z)"
+    match = re.search(pattern, task_detailed_spec, re.DOTALL | re.IGNORECASE)
     if not match:
         logger.warning(
-            "⚠️ Could not extract '## Interface' section for dependency task=%r. "
+            "⚠️ Could not extract '## %s' section for dependency task=%r. "
             "Falling back to empty string — downstream task will not see this "
-            "dependency's exact signature. First 200 chars: %r",
+            "dependency's %s. First 200 chars: %r",
+            section_name,
             task_name,
+            section_name.lower(),
             task_detailed_spec[:200],
         )
         return ""
     return match.group(1).strip()
+ 
 
 
 def validate_design_dag(base_design) -> dict:
