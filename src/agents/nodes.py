@@ -676,7 +676,7 @@ async def plannerB_task_eval(state: PlannerBTaskEvalState):
         model="deepseek/deepseek-v4-flash",
         # model='z-ai/glm-5.2',
         exclude_reasoning=False,
-        reasoning_budget=settings.plannerB_config.eval_thinking_budget,
+        reasoning_budget=settings.plannerB_config.task_eval_reasoning_effort,
     )
 
     tools = [submit_verdict]
@@ -742,7 +742,7 @@ async def plannerB_task_eval_fixer(state: PlannerBTaskEvalState):
         model='deepseek/deepseek-v4-flash',
         # model='z-ai/glm-5.2',
         exclude_reasoning=False,
-        reasoning_budget=settings.plannerB_config.task_eva_fix_reasoning_budget,
+        reasoning_budget=settings.plannerB_config.task_eva_fix_reasoning_effort,
     )
 
     response = await llm.ainvoke(
@@ -761,3 +761,4 @@ async def plannerB_task_eval_fixer(state: PlannerBTaskEvalState):
         "task_eval_round_count": state.task_eval_round_count+1,
     }
 
+# -------------------------------- Coding Loop --------------------------------

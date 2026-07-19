@@ -520,7 +520,7 @@ async def task_eval(paper_arxiv_id):
 
     # saving all evaled tasks in file
     tasks_detailed_spec = response.get("tasks_detailed_spec", {})
-    with open(".saved_content/task_details_evaled.md", "w", encoding="utf-8") as file:
+    with open(".saved_content/final_task_list.md", "w", encoding="utf-8") as file:
         file.write("# Detailed Task Specifications\n\n")
         for task_name, spec in tasks_detailed_spec.items():
             file.write(f"# Task: {task_name}\n\n")
