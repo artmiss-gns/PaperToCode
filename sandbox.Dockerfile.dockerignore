@@ -1,0 +1,3 @@
+# sandbox.Dockerfile build context — exclude everything except what it needs
+*
+!sandbox-requirements.txt

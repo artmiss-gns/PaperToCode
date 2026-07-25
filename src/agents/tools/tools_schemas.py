@@ -1,0 +1,50 @@
+from typing import Annotated, List, Union, Optional, Tuple
+from pydantic import BaseModel, Field
+
+
+# ---- argument schemas (shown to the LLM as the tool's expected input) ----
+class ReadFileArgs(BaseModel):
+    path: str = Field(..., description="File path, relative to the workspace root.")
+    offset: Optional[int] = Field(
+        None, description="1-indexed starting line for a windowed read. Omit for a full read."
+    )
+    limit: Optional[int] = Field(
+        None, description="Number of lines to read from offset. Omit for a full read."
+    )
+
+
+class WriteFileArgs(BaseModel):
+    path: str = Field(..., description="File path, relative to the workspace root.")
+    content: str = Field(..., description="Full file content. Overwrites if the file exists.")
+
+
+class EditFileArgs(BaseModel):
+    path: str = Field(..., description="File path, relative to the workspace root. Must have been read_file'd already this session.")
+    old_string: str = Field(..., description="Exact text to replace, including whitespace/indentation. Must be unique in the file.")
+    new_string: str = Field(..., description="Replacement text, including whatever indentation the result should have.")
+
+
+class MultiEditArgs(BaseModel):
+    path: str = Field(..., description="File path, relative to the workspace root. Must have been read_file'd already this session.")
+    edits: List[Tuple[str, str]] = Field(
+        ..., description="List of (old_string, new_string) pairs, applied in order, atomically (all or nothing)."
+    )
+
+
+class ListDirectoryArgs(BaseModel):
+    path: str = Field(".", description="Directory path, relative to the workspace root.")
+
+
+class DeleteFileArgs(BaseModel):
+    path: str = Field(..., description="File path, relative to the workspace root.")
+
+
+class GrepArgs(BaseModel):
+    pattern: str = Field(..., description="Text (or regex, if regex=True) to search for.")
+    path: str = Field(".", description="Directory or file to search under, relative to the workspace root.")
+    regex: bool = Field(False, description="Treat `pattern` as a regular expression instead of a plain substring.")
+
+
+class BashArgs(BaseModel):
+    command: str = Field(..., description="Shell command to run. Use 'cd subdir && ...' to target a subdirectory.")
+    timeout: int = Field(60, description="Max seconds before the command is killed.")
