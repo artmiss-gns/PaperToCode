@@ -241,11 +241,21 @@ def build_file_tools(toolkit: FileToolkit, tool_list: list = None) -> List[Struc
             ),
             func=_safe(toolkit.bash),
             args_schema=BashArgs,
-        )
+        ),
+        StructuredTool.from_function(
+            name="run_code",
+            description=(
+                "Run a Python script or pytest suite in a disposable sandboxed container. "
+                "Use runner='python' to execute a script normally, or runner='pytest' to run tests. "
+                "The path can be a specific file or a directory (e.g., '.')."
+            ),
+            func=_safe(toolkit.run_code),
+            args_schema=RunCodeArgs,
+        ),
 ]
 
     if tool_list is None:
-        tool_list = ['read_file', 'write_file', 'edit_file', 'multi_edit', 'list_directory', 'delete_file', 'grep', 'bash']
+        tool_list = [tool.name for tool in tools]
 
     return [tool for tool in tools if tool.name in tool_list]
 

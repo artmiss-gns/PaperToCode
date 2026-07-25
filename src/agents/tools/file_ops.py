@@ -319,7 +319,7 @@ class FileToolkit:
 
     # ---- execution ----
 
-    def bash(self, command: str, timeout: int = 120) -> str:
+    def bash(self, command: str, trim_output: bool = True, timeout: int = 120) -> str:
         """
         Run a shell command in a disposable Docker container, bind-mounted
         to root_dir at /workspace (so `cd tasks/task_042 && ...` works — no
@@ -354,8 +354,8 @@ class FileToolkit:
             if result.returncode == 125 or "Cannot connect to the Docker daemon" in result.stderr:
                 raise InfrastructureError(f"Host infrastructure failure: {result.stderr.strip()}")
 
-            stdout = _trim(result.stdout)
-            stderr = _trim(result.stderr)
+            stdout = _trim(result.stdout) if trim_output else result.stdout
+            stderr = _trim(result.stderr) 
             return (
                 f"$ {_trim(command, limit=200)}\n"
                 f"exit_code: {result.returncode}\n"
@@ -382,3 +382,69 @@ class FileToolkit:
                             self._read_hashes.pop(file_path_str, None)
                     except OSError:
                         self._read_hashes.pop(file_path_str, None)
+
+
+    def run_code(self, path: str, runner: str = "python", trim_output: bool =True, timeout: int = 60) -> str:
+            """
+            Run a Python file or pytest suite in a disposable Docker container.
+            Narrower trust boundary than bash: no shell, just `python {path}` or `pytest {path}`.
+            """
+            target = self._resolve(path)
+            if not target.exists():
+                raise FileToolError(f"'{path}' does not exist.")
+
+            if runner not in ("python", "python3", "pytest", "bash", "sh"):
+                # ! We are hardcoding the options here. Maybe not a good design decision
+                raise FileToolError(
+                    f"Invalid runner '{runner}'. Must be one of: python, pytest, bash, sh."
+                )
+
+            rel_path = str(target.relative_to(self.root_dir))
+            
+            docker_cmd = [
+                "docker", "run", "--rm",
+                "--user", "1000:1000",
+                "-v", f"{self.root_dir}:/workspace",
+                "-w", "/workspace",
+                "--memory=512m", "--cpus=1", "--pids-limit=100",
+                settings.sandbox_image,
+                "timeout", str(timeout), runner, rel_path
+            ]
+            try:
+                result = subprocess.run(
+                    docker_cmd,
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout + 10,
+                )
+
+                if result.returncode == 125 or "Cannot connect to the Docker daemon" in result.stderr:
+                    raise InfrastructureError(f"Host infrastructure failure: {result.stderr.strip()}")
+
+                stdout = _trim(result.stdout) if trim_output else result.stdout
+                stderr = _trim(result.stderr)
+                return (
+                    f"$ {runner} {rel_path}\n"
+                    f"exit_code: {result.returncode}\n"
+                    f"stdout:\n{stdout}\n"
+                    f"stderr:\n{stderr}"
+                )
+            except subprocess.TimeoutExpired:
+                return (
+                    f"$ {runner} {rel_path}\n"
+                    f"ERROR: command exceeded {timeout}s and was killed."
+                )
+            finally:
+                # Code execution could create outputs/modify files (e.g. models, logs).
+                # We invalidate tracked read-hashes just like we do in bash.
+                for file_path_str in list(self._read_hashes.keys()):
+                    p = Path(file_path_str)
+                    if not p.is_file():
+                        self._read_hashes.pop(file_path_str, None)
+                    else:
+                        try:
+                            current_data = p.read_bytes()
+                            if _hash_bytes(current_data) != self._read_hashes[file_path_str]:
+                                self._read_hashes.pop(file_path_str, None)
+                        except OSError:
+                            self._read_hashes.pop(file_path_str, None)

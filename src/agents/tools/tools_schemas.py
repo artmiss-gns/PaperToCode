@@ -1,6 +1,6 @@
 from typing import Annotated, List, Union, Optional, Tuple
 from pydantic import BaseModel, Field
-
+from src.core.config import settings
 
 # ---- argument schemas (shown to the LLM as the tool's expected input) ----
 class ReadFileArgs(BaseModel):
@@ -47,4 +47,24 @@ class GrepArgs(BaseModel):
 
 class BashArgs(BaseModel):
     command: str = Field(..., description="Shell command to run. Use 'cd subdir && ...' to target a subdirectory.")
+    trim_output: bool = Field(
+        default=True,
+        description=f"Trim the output to {settings.max_output_chars}. Keep the default (True) unless you need the full output.",
+    )
     timeout: int = Field(60, description="Max seconds before the command is killed.")
+
+
+class RunCodeArgs(BaseModel):
+    path: str = Field(
+        ..., 
+        description="Path to the file or directory to run. Use '.' for the current directory."
+    )
+    runner: str = Field(
+        default="python", 
+        description="Interpreter or test runner to use: 'python', 'pytest', 'bash', or 'sh'."
+    )
+    trim_output: bool = Field(
+        default=True,
+        description=f"Trim the output to {settings.max_output_chars}. Keep the default (True) unless you need the full output.",
+    )
+    timeout: int = Field(default=60, description="Execution timeout in seconds.", le=300)
