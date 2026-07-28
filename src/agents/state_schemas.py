@@ -81,3 +81,19 @@ class PlannerBTaskEvalState(BaseModel):
     task_eval_message_history: Annotated[list[BaseMessage], add_messages] = Field(default_factory=list)
     task_eval_round_count: int = 0
     is_task_eval_final_round: bool = False
+
+class CodingCycleState(BaseModel):
+    paper_arxiv_id: str
+    manager_messages: Annotated[list[BaseMessage], add_messages] = Field(default_factory=list)
+    coder_messages: Annotated[list[BaseMessage], add_messages] = Field(default_factory=list)
+    tester_messages: Annotated[list[BaseMessage], add_messages] = Field(default_factory=list)
+    task_stack: list = Field(default_factory=list)
+    task_done: bool = True
+    coder_task_done: bool = False
+    test_task_done: bool = False
+    current_task_name: str = ""
+    current_task_spec: str = ""
+    tester_fix_request: str = ""
+    coder_round: int = 1 # how many times coder can call tools, run, analyze... . It is added to prevent infinite-loops of run and fix
+    tester_round: int = 1
+    coder_tester_round: int = 0 # coder tester calls limit

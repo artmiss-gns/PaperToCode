@@ -8,6 +8,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import List, Optional, Tuple
 from src.core.config import settings
+from src.core.logger import get_logger
+import logging
+
+base_logger = get_logger(name=__name__)
+
 
 class FileToolError(Exception):
     """Base error for all file tool operations. Caught and returned to the
@@ -45,7 +50,7 @@ def _hash_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def _trim(text: str, limit: int = settings.max_output_chars) -> str:
+def _trim(text: str, limit: int = settings.coding_cycle_config.max_output_chars) -> str:
     """Cap subprocess output so a noisy command (pip install, find /) can't
     blow the context budget. Truncates the middle, keeps head and tail —
     errors are usually at the end, the command being run is clear from the
@@ -94,7 +99,7 @@ class FileToolkit:
                 "Please start Docker before running the agent."
             )
 
-    # ---- path safety -----------------------------------------------------
+    # -------------------- path safety --------------------
 
     def _resolve(self, path: str) -> Path:
         """Resolve `path` relative to root_dir and verify it doesn't escape it."""
@@ -108,7 +113,22 @@ class FileToolkit:
             )
         return candidate
 
-    # ---- read ---------------------------------------------------------
+    # -------------------- reset state --------------------
+    def _reset_read_state(self) -> None:
+        """
+        Clear all read-provenance tracking for this toolkit.
+
+        Call this exactly when the caller's message history is also reset
+        (i.e. when coder_task_done / tester_task_done fires and coder_messages
+        / tester_messages get wiped) — NOT on any other cadence. The model's
+        memory of file contents is scoped to its message history; this dict
+        must be scoped to the same boundary, or edit_file can pass a
+        read-before-edit check for a read the model itself no longer has in
+        context.
+        """
+        self._read_hashes.clear()
+
+    # -------------------- read --------------------
 
     def read_file(
         self,
@@ -125,6 +145,9 @@ class FileToolkit:
         detection. A windowed read is enough to satisfy that requirement —
         it does not require a prior full read of the same file.
         """
+        logger = logging.LoggerAdapter(base_logger)
+        logger.info(f"🛠️ Read file tool. path: {path}")
+
         target = self._resolve(path)
         if not target.is_file():
             raise FileToolError(f"'{path}' does not exist or is not a file.")
@@ -151,6 +174,9 @@ class FileToolkit:
 
     def list_directory(self, path: str = ".") -> str:
         """List immediate files and directories under `path`."""
+        logger = logging.LoggerAdapter(base_logger)
+        logger.info(f"🛠️ List Directory tool. path: {path}")
+
         target = self._resolve(path)
         if not target.is_dir():
             raise FileToolError(f"'{path}' does not exist or is not a directory.")
@@ -160,12 +186,15 @@ class FileToolkit:
         ]
         return "\n".join(lines) if lines else "(empty directory)"
 
-    # ---- write ---------------------------------------------------------
+    # -------------------- write --------------------
 
     def write_file(self, path: str, content: str) -> str:
         """Create or fully overwrite a file. Updates the read-hash so an
         immediate edit_file call on the same content succeeds (writing
         counts as knowing the current state)."""
+        logger = logging.LoggerAdapter(base_logger)
+        logger.info(f"🛠️ Write file tool. path: {path}")
+
         target = self._resolve(path)
         target.parent.mkdir(parents=True, exist_ok=True)
         data = content.encode("utf-8")
@@ -176,6 +205,9 @@ class FileToolkit:
     def delete_file(self, path: str) -> str:
         """Delete a file. Used by Manager to clear code for a superseded
         task version."""
+        logger = logging.LoggerAdapter(base_logger)
+        logger.info(f"🛠️ Delete file tool. path: {path}")
+
         target = self._resolve(path)
         if not target.is_file():
             raise FileToolError(f"'{path}' does not exist or is not a file.")
@@ -183,7 +215,7 @@ class FileToolkit:
         self._read_hashes.pop(str(target), None)
         return f"Deleted '{path}'."
 
-    # ---- edit -----------------------------------------------------------
+    # -------------------- edit --------------------
 
     def _check_read_before_edit(self, target: Path) -> bytes:
         """Shared precondition check for edit_file / multi_edit."""
@@ -215,6 +247,9 @@ class FileToolkit:
           - AmbiguousMatchError if it's found more than once (caller should
             retry with more surrounding context to make it unique)
         """
+        logger = logging.LoggerAdapter(base_logger)
+        logger.info(f"🛠️ Edit file tool. path: {path}")
+
         target = self._resolve(path)
         current = self._check_read_before_edit(target)
         text = current.decode("utf-8", errors="replace")
@@ -245,6 +280,9 @@ class FileToolkit:
         prior edits in the batch already applied). Nothing is written to
         disk unless the entire batch succeeds.
         """
+        logger = logging.LoggerAdapter(base_logger)
+        logger.info(f"🛠️ Multi edit tool. path: {path}")
+
         target = self._resolve(path)
         current = self._check_read_before_edit(target)
         text = current.decode("utf-8", errors="replace")
@@ -268,7 +306,7 @@ class FileToolkit:
         self._read_hashes[str(target)] = _hash_bytes(new_data)
         return f"Applied {len(edits)} edits to '{path}'."
 
-    # ---- search -----------------------------------------------------------
+    # -------------------- search --------------------
 
     def grep(self, pattern: str, path: str = ".", regex: bool = False) -> str:
         """
@@ -280,6 +318,9 @@ class FileToolkit:
         than "show me this known location". Reuses _resolve for the same
         root_dir path-safety guarantee as every other method here.
         """
+        logger = logging.LoggerAdapter(base_logger)
+        logger.info(f"🛠️ Grep tool. path: {path}")
+
         base = self._resolve(path)
         if not base.exists():
             raise FileToolError(f"'{path}' does not exist.")
@@ -317,7 +358,7 @@ class FileToolkit:
             )
         return out
 
-    # ---- execution ----
+    # -------------------- execution --------------------
 
     def bash(self, command: str, trim_output: bool = True, timeout: int = 120) -> str:
         """
@@ -331,13 +372,16 @@ class FileToolkit:
         whose content changed or were deleted. Files left unchanged retain their
         tracked read state.
         """
+        logger = logging.LoggerAdapter(base_logger)
+        logger.info(f"🛠️ Bash tool. command: {command}")
+
         docker_cmd = [
             "docker", "run", "--rm",
             "--user", "1000:1000",  # non-root inside the container
             "-v", f"{self.root_dir}:/workspace",
             "-w", "/workspace",
             "--memory=512m", "--cpus=1", "--pids-limit=100",
-            settings.sandbox_image,
+            settings.coding_cycle_config.sandbox_image,
             "timeout", str(timeout), "bash", "-c", command,
         ]
         try:
@@ -389,6 +433,9 @@ class FileToolkit:
             Run a Python file or pytest suite in a disposable Docker container.
             Narrower trust boundary than bash: no shell, just `python {path}` or `pytest {path}`.
             """
+            logger = logging.LoggerAdapter(base_logger)
+            logger.info(f"🛠️ Run code tool. path: {path}. runner: {runner}.")
+            
             target = self._resolve(path)
             if not target.exists():
                 raise FileToolError(f"'{path}' does not exist.")
@@ -407,7 +454,7 @@ class FileToolkit:
                 "-v", f"{self.root_dir}:/workspace",
                 "-w", "/workspace",
                 "--memory=512m", "--cpus=1", "--pids-limit=100",
-                settings.sandbox_image,
+                settings.coding_cycle_config.sandbox_image,
                 "timeout", str(timeout), runner, rel_path
             ]
             try:

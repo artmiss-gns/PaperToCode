@@ -1,7 +1,7 @@
 from __future__ import annotations
 import asyncio
 import logging
-from typing import Annotated, List, Union, Optional, Tuple
+from typing import Annotated, List, Union, Optional, Tuple, Literal
 
 from langchain.tools import InjectedState
 from langchain_core.tools import tool, StructuredTool
@@ -274,21 +274,37 @@ def add_sandbox_dependency(packages: list[str]) -> str:
     logger = logging.LoggerAdapter(base_logger)
 
     current = (
-        settings.sandbox_requirements_path.read_text().splitlines()
-        if settings.sandbox_requirements_path.exists() else []
+        settings.coding_cycle_config.sandbox_requirements_path.read_text().splitlines()
+        if settings.coding_cycle_config.sandbox_requirements_path.exists() else []
     )
     new_pkgs = [p for p in packages if p not in current]
     if not new_pkgs:
         return f"No new packages — {packages} already in sandbox-requirements.txt."
 
-    settings.sandbox_requirements_path.write_text("\n".join(current + new_pkgs) + "\n")
+    settings.coding_cycle_config.sandbox_requirements_path.write_text("\n".join(current + new_pkgs) + "\n")
 
     logger.info(f"[sandbox] rebuilding image: adding {new_pkgs}")
     result = subprocess.run(
-        ["docker", "build", "-t", settings.sandbox_image, "-f", "sandbox.Dockerfile", "."],
-        cwd=settings.sandbox_build_dir, capture_output=True, text=True, timeout=600,
+        ["docker", "build", "-t", settings.coding_cycle_config.sandbox_image, "-f", "sandbox.Dockerfile", "."],
+        cwd=settings.coding_cycle_config.sandbox_build_dir, capture_output=True, text=True, timeout=600,
     )
     if result.returncode != 0:
         return f"Added {new_pkgs} to requirements, but REBUILD FAILED:\n{result.stderr[-1500:]}"
 
     return f"Added {new_pkgs}, image rebuilt successfully."
+
+@tool
+def coder_task_done() -> str:
+    """
+    Call this tool when your task is done, and is ready to be delivered to the next agent.
+    """
+
+    return "TASK_DONE"
+
+@tool
+def tester_task_done(route: Literal['test_pass', 'report_to_coder']) -> str:
+    """
+    Call this tool when your task is done. Choose 'test_pass' if the tests passed, or 'report_to_coder' if the tests failed.
+    """
+
+    return route

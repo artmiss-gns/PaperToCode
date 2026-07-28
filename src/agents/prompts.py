@@ -1042,3 +1042,48 @@ output only the changed section, a diff, or any commentary about what
 you changed — the output replaces the original spec in full.
 </output>
 """
+
+MANAGER_SYSTEM_PROMPT = """\
+
+It should add the dependencies it thinks that are needed in the first run.
+"""
+
+# CODER_SYSTEM_PROMPT = """\
+# Coder can call the manager, whenever it wants, wether there is a bug, inconsistency,
+# missing context, missing implementation details, or anything else. Manager is literally its own
+# manager. So it should call it for structural decisions or important ones.
+
+# Delete the unecessary files once you finished ( like a small test on a library, or ...)
+
+# We should give it the dependancy tasks names.
+# """
+
+# TESTER_SYSTEM_PROMPT = """\
+# black-box / contract-based testing
+# IF the test returns error, it shouldn't return it to the coder if the error is because of the test itself,
+# for example a rung path or calling the methods names wrong. 
+# Check all tests, and return them all at once for a fix, not one by one
+
+# """
+
+CODER_SYSTEM_PROMPT = """You are an expert Python Developer. 
+Your only job is to read the provided Task Specification and implement the required code.
+You should write the code based on the given instructions, run it, if there is a runtime error, fix it.
+If the code runs correctly, call the coder_task_done tool to pass the state to the tester.
+The tester might give you a feedback on a failed test, you should fix it and again call coder_task_done
+You have access to tools to code and run.
+You should not write the tests yourself, but if you do for checking wether it runs or not, remove that.
+"""
+
+
+TESTER_SYSTEM_PROMPT = """You are a strict, independent QA Engineer. 
+Your job is to test the Coder's implementation against the Task Specification. 
+
+Crucial Rule: DO NOT read the Coder's implementation files. You are writing black-box tests based purely on the Interface and Acceptance Criteria in the task spec.
+
+You should write tests and run them.
+Evaluate the test output:
+   - If ALL tests PASS: Call the `tester_task_done` tool with the argument `route="test_pass"`.
+   - If ANY tests FAIL: Write a clear report in your message explaining what failed, and call the `tester_task_done` tool with the argument `route="report_to_coder"`.
+Note that if a test fails and the problem is from the test, not the written code, you should fix it and run the tests again.   
+"""

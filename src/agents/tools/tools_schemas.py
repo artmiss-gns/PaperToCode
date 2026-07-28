@@ -49,7 +49,7 @@ class BashArgs(BaseModel):
     command: str = Field(..., description="Shell command to run. Use 'cd subdir && ...' to target a subdirectory.")
     trim_output: bool = Field(
         default=True,
-        description=f"Trim the output to {settings.max_output_chars}. Keep the default (True) unless you need the full output.",
+        description=f"Trim the output to {settings.coding_cycle_config.max_output_chars}. Keep the default (True) unless you need the full output.",
     )
     timeout: int = Field(60, description="Max seconds before the command is killed.")
 
@@ -65,6 +65,6 @@ class RunCodeArgs(BaseModel):
     )
     trim_output: bool = Field(
         default=True,
-        description=f"Trim the output to {settings.max_output_chars}. Keep the default (True) unless you need the full output.",
+        description=f"Trim the output to {settings.coding_cycle_config.max_output_chars}. Keep the default (True) unless you need the full output.",
     )
     timeout: int = Field(default=60, description="Execution timeout in seconds.", le=300)

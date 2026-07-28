@@ -62,11 +62,23 @@ class PlannerBConfig(BaseModel):
     task_eva_fix_reasoning_effort: str = 'high' # deepseek v4 flash
     max_task_eval_rounds: int = 2
 
-    # coding cycle
+
+class CodingCycleConfig(BaseModel):
+    
+    coding_workspace_dir: Path = PROJECT_ROOT / "workspace_sandbox"
+    sandbox_requirements_path: Path = PROJECT_ROOT / "sandbox-requirements.txt"
+    sandbox_build_dir: Path = PROJECT_ROOT # repo root, where sandbox.Dockerfile lives
+    sandbox_image: str = "paper2code-sandbox:latest"
+    max_output_chars: int = 4000
+    coder_round_limit: int = 15
+    tester_round_limit: int = 10
+    coder_tester_round_limit: int = 5
+
     coder_reasoning_effort: str = 'high'
     manager_reasoning_effort: str = 'max' 
     tester_reasoning_effort: str = 'high' 
     max_coding_rounds: int = 4
+    
 
 class AppSettings(BaseSettings):
     """
@@ -94,14 +106,7 @@ class AppSettings(BaseSettings):
         env_file=".env", env_file_encoding="utf-8", extra="ignore"
     )
 
-    # Workspace
-    coding_workspace_dir: Path = PROJECT_ROOT / ".workspace_sandbox"
-    sandbox_requirements_path: Path = PROJECT_ROOT / "sandbox-requirements.txt"
-    sandbox_build_dir: Path = PROJECT_ROOT # repo root, where sandbox.Dockerfile lives
-    sandbox_image: str = "paper2code-sandbox:latest"
-    max_output_chars: int = 4000
-    
-
-
+    # Coding Cycle 
+    coding_cycle_config: CodingCycleConfig = CodingCycleConfig()
 
 settings = AppSettings()

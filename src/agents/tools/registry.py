@@ -1,0 +1,39 @@
+# src/agents/tools/registry.py
+"""
+Singleton tool registry for coding_cycle.
+
+Built once at import time. Coder and Tester each get their OWN FileToolkit
+instance (own root_dir scope, own _read_hashes) — they are conceptually
+separate sessions, not a shared toolkit. The same tool objects built here
+must be used both in ToolNode(tools=...) at graph-construction time and in
+llm.bind_tools(...) inside the node functions — if these ever diverge into
+different FileToolkit instances, read-provenance tracking silently splits
+across two toolkits that don't know about each other.
+"""
+
+from src.core.config import settings
+from src.agents.tools.file_ops import FileToolkit
+from src.agents.tools.tools import build_file_tools
+from src.agents.tools.tools import add_sandbox_dependency
+from src.agents.tools.tools import coder_task_done, tester_task_done
+
+
+_ROOT_DIR = settings.coding_cycle_config.coding_workspace_dir
+_FILE_TOOL_NAMES = [
+    'read_file', 'write_file', 'edit_file', 'multi_edit',
+    'list_directory', 'delete_file', 'grep', 'run_code',
+]
+# ! Make sure the tool list here matches the tools that are defined in the build_file_tools
+
+# ---- Manager toolkit
+
+
+# ---- Coder FileKit toolkit
+coder_file_toolkit = FileToolkit(root_dir=_ROOT_DIR, max_grep_results=10)
+_coder_file_tools = build_file_tools(toolkit=coder_file_toolkit, tool_list=_FILE_TOOL_NAMES)
+CODER_TOOLS = [*_coder_file_tools, add_sandbox_dependency, coder_task_done]
+
+# ---- Tester FileKit toolkit
+tester_file_toolkit = FileToolkit(root_dir=_ROOT_DIR, max_grep_results=10)
+_tester_file_tools = build_file_tools(toolkit=tester_file_toolkit, tool_list=_FILE_TOOL_NAMES)
+TESTER_TOOLS = [*_tester_file_tools, add_sandbox_dependency, tester_task_done]

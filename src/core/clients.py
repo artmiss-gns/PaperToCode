@@ -4,9 +4,10 @@ from qdrant_client import QdrantClient
 from src.core.config import settings
 from langchain_openai import ChatOpenAI
 from langchain_deepseek import ChatDeepSeek
+from langchain_openrouter import ChatOpenRouter
 import atexit
 import sys
-from typing import Literal, Optional
+from typing import Literal, Optional, Dict, Any
 import copy
 
 
@@ -91,7 +92,7 @@ def get_deepseek_v4_flash(temperature=None, extra_body: dict = None, client: Lit
 # poolside/laguna-m.1:free
 # nvidia/nemotron-3-ultra-550b-a55b:free
 # xiaomi/mimo-v2.5-pro
-def get_openrouter_client(
+def get_chatopenai_client(
     model: str,
     temperature: Optional[float] = None,
     max_tokens: Optional[int] = None,
@@ -161,6 +162,71 @@ def get_openrouter_client(
     }
 
     return ChatOpenAI(**client_kwargs)
+
+
+def get_openrouter_client(
+    model: str,
+    temperature: Optional[float] = None,
+    max_tokens: Optional[int] = None,
+    top_p: Optional[float] = None,
+    reasoning_effort: Optional[Literal["none", "minimal", "low", "medium", "high", "xhigh", "max"]] = None,
+    exclude_reasoning: bool = False,
+    timeout: Optional[float] = None,
+    max_retries: Optional[int] = None,
+    # provider_order: Optional[list[str]] = None,
+    extra_model_kwargs: Optional[Dict[str, Any]] = None,
+) -> ChatOpenRouter:
+    """
+    Returns a unified LangChain chat client specifically for OpenRouter.
+    Avoids OpenAI-specific legacy parameters (like 'extra_body') that cause crashes.
+    """
+    # Base parameters supported natively by ChatOpenRouter
+    client_kwargs = {
+        "model": model,
+        "temperature": temperature,
+        "max_tokens": max_tokens,
+        "top_p": top_p,
+        "timeout": timeout,
+        "max_retries": max_retries,
+    }
+
+    # OpenRouter now supports these directly on the class
+    # if provider_order:
+    #     client_kwargs["openrouter_provider"] = {"order": provider_order}
+
+    reasoning_config = {}
+    if exclude_reasoning:
+        reasoning_config["exclude"] = True
+    elif reasoning_effort is not None:
+        reasoning_config["effort"] = reasoning_effort
+        
+    if reasoning_config:
+        client_kwargs["reasoning"] = reasoning_config
+
+    # 3. Filter out Nones to prevent Pydantic validation errors (like max_retries)
+    client_kwargs = {k: v for k, v in client_kwargs.items() if v is not None}
+
+    # Handle custom/advanced parameters using standard model_kwargs
+    # If you have OPENROUTER_MODEL_DEFAULTS defined elsewhere, we merge them here.
+    model_kwargs = {}
+    
+    # Safely pull from your global defaults if they exist
+    if 'OPENROUTER_MODEL_DEFAULTS' in globals():
+        model_defaults = OPENROUTER_MODEL_DEFAULTS.get(model, {})
+        # Gracefully handle if your defaults still use the old 'extra_body' format
+        if "extra_body" in model_defaults:
+            model_kwargs = copy.deepcopy(model_defaults["extra_body"])
+        elif "model_kwargs" in model_defaults:
+            model_kwargs = copy.deepcopy(model_defaults["model_kwargs"])
+
+    # Merge any specific task kwargs passed into this function
+    if extra_model_kwargs:
+        model_kwargs = _deep_update(model_kwargs, extra_model_kwargs)
+        
+    if model_kwargs:
+        client_kwargs["model_kwargs"] = model_kwargs
+
+    return ChatOpenRouter(**client_kwargs)
 
 
 def _deep_update(d, u):

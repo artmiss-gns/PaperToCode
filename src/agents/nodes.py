@@ -21,6 +21,9 @@ from src.agents.prompts import (
     PlannerB_DETAILED_TASK_WRITER_HUMAN_MESSAGE,
     PlannerB_TASK_EVAL_SYSTEM_PROMPT,
     PlannerB_TASK_EVAL_FIXER_SYSTEM_PROMPT,
+    MANAGER_SYSTEM_PROMPT,
+    CODER_SYSTEM_PROMPT,
+    TESTER_SYSTEM_PROMPT,
 )
 from src.agents.schemas import (
     FilterOutput,
@@ -35,12 +38,24 @@ from src.agents.state_schemas import (
     PlannerBState,
     PlannerBTaskWriterState,
     PlannerBTaskEvalState,
+    CodingCycleState,
 )
-
 from src.agents.utils import extract_design_dag, get_execution_waves, validate_design_dag
-
-from src.agents.tools import rag_search_tool, web_search_tavily, submit_verdict
-from src.core.clients import get_deepseek_v4_flash, get_openrouter_client
+from src.agents.tools.tools import(
+    rag_search_tool,
+    web_search_tavily,
+    submit_verdict,
+    build_file_tools,
+    add_sandbox_dependency,
+    coder_task_done,
+    tester_task_done,
+)
+from src.agents.tools.registry import (
+    coder_file_toolkit, CODER_TOOLS,
+    tester_file_toolkit, TESTER_TOOLS,
+)
+from src.agents.tools.file_ops import FileToolkit
+from src.core.clients import get_deepseek_v4_flash, get_chatopenai_client, get_openrouter_client
 from src.core.config import settings
 from src.core.logger import get_logger
 from src.rag.rag_utils import format_heading, get_headings, get_unique_heading
@@ -226,7 +241,7 @@ async def plannerB_gap_finder(state: PlannerBState):
     # llm = get_deepseek_v4_flash()
 
     # ! for some reason the DeepSeekChat client has some problems with structured output
-    llm = get_openrouter_client(
+    llm = get_chatopenai_client(
         model="deepseek/deepseek-v4-flash",
         exclude_reasoning=True,
     )
@@ -380,7 +395,7 @@ async def plannerB_base_design(state: PlannerBBaseDesignerState):
     # TODO: Upgrade to better models later.
     # llm = get_deepseek_v4_flash(extra_body=extra_body, client='deepseek')
 
-    llm = get_openrouter_client(
+    llm = get_chatopenai_client(
         # model='deepseek/deepseek-v4-flash',
         model='z-ai/glm-5.2',
         reasoning_effort=settings.plannerB_config.designer_reasoning_effort,
@@ -485,7 +500,7 @@ async def plannerB_base_design_eval(state: PlannerBBaseDesignerState):
     # TODO: Upgrade to better models later.
     llm = get_deepseek_v4_flash(extra_body=extra_body, client='openai')
 
-    # llm = get_openrouter_client(
+    # llm = get_chatopenai_client(
     #     model='z-ai/glm-5.2',
     #     # reasoning_budget=settings.plannerB_config.eval_thinking_budget,
     #     reasoning_effort=settings.plannerB_config.eval_reasoning_effort,
@@ -558,7 +573,7 @@ async def plannerB_base_design_format(state: PlannerBBaseDesignerState):
     llm = llm.with_structured_output(schema=FormattedDesign, method="json_schema")
     # For DeepSeekChat client, method='function_calling' doesn't work. And overal, json_schema fits this task better
 
-    # llm = get_openrouter_client(
+    # llm = get_chatopenai_client(
     #     model='deepseek/deepseek-v4-flash',
     #     exclude_reasoning=True,
     #     temperature=0,
@@ -623,7 +638,7 @@ async def plannerB_task_writer(state: PlannerBTaskWriterState):
     # llm = get_deepseek_v4_flash(extra_body=extra_body, client='deepseek')
 
     # NOTE: z-ai/glm-5.2 and sonnet 5 performed best, for later full version we can use z-ai/glm-5.2, its much cheaper than sonnet
-    llm = get_openrouter_client(
+    llm = get_chatopenai_client(
         model='z-ai/glm-5.2',
         # model='nvidia/nemotron-3-ultra-550b-a55b:free',
         # reasoning_budget=settings.plannerB_config.task_writer_thinking_budget,
@@ -672,7 +687,7 @@ async def plannerB_task_eval(state: PlannerBTaskEvalState):
         final_directive += "This is the final review round. Do whatever important check left. If no check left and we are okay, call submit_verdict tool."
     messages.append(HumanMessage(content=final_directive.strip()))
 
-    llm = get_openrouter_client(
+    llm = get_chatopenai_client(
         model="deepseek/deepseek-v4-flash",
         # model='z-ai/glm-5.2',
         exclude_reasoning=False,
@@ -738,7 +753,7 @@ async def plannerB_task_eval_fixer(state: PlannerBTaskEvalState):
         HumanMessage(content=f"Eval Fix Request:\n{state.task_eval}"),
     ]
 
-    llm = get_openrouter_client(
+    llm = get_chatopenai_client(
         model='deepseek/deepseek-v4-flash',
         # model='z-ai/glm-5.2',
         exclude_reasoning=False,
@@ -762,3 +777,196 @@ async def plannerB_task_eval_fixer(state: PlannerBTaskEvalState):
     }
 
 # -------------------------------- Coding Loop --------------------------------
+
+async def manager(state: CodingCycleState):
+
+    # previous task is done, pop new task (also works for the first run)
+    if state.task_done:
+        task_name = state.task_stack.pop(0)
+        task_spec = state.tasks.get(task_name)
+
+        return {
+            'task_stack': state.task_stack, # if new task is popped
+            'current_task_name': task_name,
+            'current_task_spec': task_spec,
+            'task_done': False,
+        }
+    else:
+        messages = [
+            SystemMessage(content=MANAGER_SYSTEM_PROMPT),
+        ]
+
+        return {
+            "coder_messages": Overwrite([]),
+            "tester_messages": Overwrite([]),
+            "task_done": False,
+            "tester_fix_request": "",
+            'coder_round': 1,
+            'tester_round': 1,
+            'coder_tester_round': 1,
+        }
+
+async def coder(state: CodingCycleState):
+    logger = logging.LoggerAdapter(base_logger, extra={"arxiv_id": state.paper_arxiv_id, "graph": "CodingCycle"})
+    logger.info(f"🤖 Coder Agent - Task: {state.current_task_name}")
+    logger.info(f"round {state.coder_round} out of {settings.coding_cycle_config.coder_round_limit}.")
+    logger.info(f"coder-tester round {state.coder_tester_round} out of {settings.coding_cycle_config.coder_tester_round_limit}.")
+    
+
+    is_final_coder_round = state.coder_round >= settings.coding_cycle_config.coder_round_limit
+    is_final_coder_tester_round = state.coder_tester_round >= settings.coding_cycle_config.coder_tester_round_limit
+
+    # --- Constructing the messages
+    system_message = CODER_SYSTEM_PROMPT + '\n'
+    system_message += f"Coder Round {state.coder_round} out of {settings.coding_cycle_config.coder_round_limit}.\n"
+    system_message += f"Coder-Tester Round {state.coder_tester_round} out of {settings.coding_cycle_config.coder_tester_round_limit}.\n"
+
+    if is_final_coder_round:
+        system_message += "This is your last round. You should fix the remaining issues and call the task_done tool"
+    if is_final_coder_tester_round:
+        system_message += "This is the last coder-tester round."
+
+    messages = [
+        SystemMessage(content=system_message),
+        HumanMessage(content=f"The Task:\n{state.current_task_name}\n{state.current_task_spec}"),
+        *state.coder_messages,
+    ]
+    if state.tester_fix_request:
+        messages.append(
+            HumanMessage(
+                content=f"The tester has some feedback on your code. Please fix it.\n\n{state.tester_fix_request}"
+            )
+        )
+    # ! Some Context Engineering is needed here. Do we need to reset the coder's history after tester response.
+    # ! Or maybe summarizing it 
+    # TODO: make the final_directive text better
+
+    # ----- setup the tools
+    tools = CODER_TOOLS
+    # NOTE: Do not define the tools here, define them in the registry.py file
+
+    # ? Should I remove this condition?
+    if is_final_coder_round:
+        tools = [coder_task_done]
+
+    llm = get_chatopenai_client(
+        # model="nvidia/nemotron-3-ultra-550b-a55b:free",
+        model="deepseek/deepseek-v4-flash",
+        exclude_reasoning=False,
+        reasoning_effort=settings.coding_cycle_config.coder_reasoning_effort,
+    )
+
+    # llm = get_openrouter_client(
+    #     # model="nvidia/nemotron-3-ultra-550b-a55b:free",
+    #     model="deepseek/deepseek-v4-flash",
+    #     exclude_reasoning=False,
+    #     reasoning_effort=settings.coding_cycle_config.coder_reasoning_effort,
+    # )
+    llm = llm.bind_tools(tools)
+
+    response: AIMessage = await llm.ainvoke(
+        messages,
+        config={
+            "tags": ["coding-cycle", "coder", state.current_task_name],
+            "metadata": {"arxiv_id": state.paper_arxiv_id, "task_name": state.current_task_name},
+        },
+    )
+
+    # check if task_done is called
+    is_task_done = any(tc["name"] == "coder_task_done" for tc in response.tool_calls)
+
+    return {
+        # 'coder_messages': [response] if not is_task_done else Overwrite([]),
+        'coder_messages': [response],
+        'tester_messages': Overwrite([]), # clearing the tester messages. It is not done in its own state due to routing problems when the message history is cleared
+        'tester_round': 1, # reset the tester round to zero
+        'coder_task_done': is_task_done,
+        'coder_round': state.coder_round+1,
+        'coder_tester_round': state.coder_tester_round+1 if is_task_done else state.coder_tester_round
+    }
+    
+
+async def tester(state: CodingCycleState):
+    logger = logging.LoggerAdapter(base_logger, extra={"arxiv_id": state.paper_arxiv_id, "graph": "CodingCycle"})
+    logger.info(f"🤖 Tester Agent - Task: {state.current_task_name}")
+    logger.info(f"round {state.tester_round} out of {settings.coding_cycle_config.tester_round_limit}.")
+    logger.info(f"coder-tester round {state.coder_tester_round} out of {settings.coding_cycle_config.coder_tester_round_limit}.")
+
+    is_final_tester_round = state.tester_round >= settings.coding_cycle_config.tester_round_limit
+    is_final_coder_tester_round = state.coder_tester_round >= settings.coding_cycle_config.coder_tester_round_limit 
+
+
+    # --- Constructing the messages (llm input)
+    system_message = TESTER_SYSTEM_PROMPT + '\n'
+    system_message += f"Test Round {state.tester_round} out of {settings.coding_cycle_config.tester_round_limit}.\n"
+    system_message += f"Coder Tester Round {state.coder_tester_round} out of {settings.coding_cycle_config.coder_tester_round_limit}.\n"
+
+    if is_final_tester_round:
+        system_message += "This is your last round. You should give the final feedback. and call the task_done tool"
+    if is_final_coder_tester_round:
+        system_message += "This is the last coder-tester round."
+
+    messages = [
+        SystemMessage(content=system_message),
+        HumanMessage(content=f"The Task:\n{state.current_task_name}\n{state.current_task_spec}"),
+        *state.tester_messages,
+    ]
+    if state.tester_fix_request:
+        messages.append(
+            HumanMessage(
+                content=(
+                    f"You previously raised this feedback, and the coder has applied some changes.\n"
+                    f"This is your last feedback: {state.tester_fix_request}\n\n"
+                    "Check wether the test cases work now, and there is no more case to test"
+                )
+            )
+        )
+
+    # ----- setup the tools
+    tools = TESTER_TOOLS
+    # NOTE: Do not define the tools here, define them in the registry.py file
+
+    if is_final_tester_round:
+        tools = [tester_task_done]
+
+    # ----- setup llm
+    llm = get_chatopenai_client(
+        # model="nvidia/nemotron-3-ultra-550b-a55b:free",
+        model="deepseek/deepseek-v4-flash",
+        exclude_reasoning=False,
+        reasoning_effort=settings.coding_cycle_config.tester_reasoning_effort,
+    )
+    # llm = get_openrouter_client(
+    #     # model="nvidia/nemotron-3-ultra-550b-a55b:free",
+    #     model="deepseek/deepseek-v4-flash",
+    #     exclude_reasoning=False,
+    #     reasoning_effort=settings.coding_cycle_config.tester_reasoning_effort,
+    # )
+    llm = llm.bind_tools(tools)
+
+    # ----- call llm
+    response: AIMessage = await llm.ainvoke(
+        messages,
+        config={
+            "tags": ["coding-cycle", "tester", state.current_task_name],
+            "metadata": {"arxiv_id": state.paper_arxiv_id, "task_name": state.current_task_name},
+        },
+    )
+
+    # check if task_done is called
+    tester_fix_request = "" # Default to empty
+    is_task_done = any(tc["name"] == "tester_task_done" for tc in response.tool_calls)
+    # ! is_task_done is basically useless in the tester, because the routing checks only the tool calls
+
+    if not is_task_done:
+        tester_fix_request = response.content
+
+    return {
+        # 'tester_messages': [response] if not is_task_done else Overwrite([]),
+        'tester_messages': [response],
+        'coder_messages': Overwrite([]), # clearing the coder messages. It is not done in its own state due to routing problems when the message history is cleared
+        'tester_fix_request': tester_fix_request,
+        'coder_round': 0,
+        'test_task_done': is_task_done,
+        'tester_round': state.tester_round+1
+    }

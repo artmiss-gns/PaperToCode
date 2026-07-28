@@ -303,4 +303,3 @@ def validate_design_dag(base_design) -> dict:
         }
 
     return _validate_dag(base_design)
-

@@ -4,12 +4,11 @@ import json
 import logging
 
 from dotenv import load_dotenv
-from dotenv import load_dotenv
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph import END, START, StateGraph
 from langgraph.prebuilt import ToolNode, tools_condition
 from langgraph.types import Send
-
+from langchain.messages import AIMessage
 from src.agents.nodes import (
     plannerB_base_design,
     plannerB_base_design_eval,
@@ -26,6 +25,7 @@ from src.agents.nodes import (
     plannerA_context_generation,
     plannerA_local_gap_filling,
     plannerA_synthesizer,
+    coder, tester, manager,
 )
 from src.agents.state_schemas import (
     PlannerAState,
@@ -34,8 +34,10 @@ from src.agents.state_schemas import (
     PlannerBState,
     PlannerBTaskWriterState,
     PlannerBTaskEvalState,
+    CodingCycleState,
 )
-from src.agents.tools import rag_search_tool, submit_verdict, web_search_tavily
+from src.agents.tools.tools import rag_search_tool, submit_verdict, web_search_tavily
+from src.agents.tools.registry import CODER_TOOLS, TESTER_TOOLS
 from src.agents.utils import extract_section, ingest_paper
 from src.core.clients import _close_qdrant_client
 from src.core.logger import get_logger
@@ -446,6 +448,12 @@ async def detailed_task_writer():
             file.write(spec)
             file.write("\n\n" + "=" * 80 + "\n\n")
 
+    # writing each task in a separate file
+    for task_name, spec in tasks_detailed_spec.items():
+        with open(f"{settings.coding_cycle_config.coding_workspace_dir}/tasks/{task_name}.md", "w", encoding="utf-8") as file:
+            file.write(f"# Task: {task_name}\n\n")
+            file.write(spec)
+
     # saving as JSON to access each task individually
     with open(".saved_content/task_details.json", "w", encoding="utf-8") as file:
         json.dump(tasks_detailed_spec, file, indent=4)
@@ -527,6 +535,127 @@ async def task_eval(paper_arxiv_id):
             file.write(spec)
             file.write("\n\n" + "=" * 80 + "\n\n")
 
+    # save each task in an individual file
+    for task_name, spec in tasks_detailed_spec.items():
+        with open(f"{settings.coding_cycle_config.coding_workspace_dir}/tasks/{task_name}.md", "w", encoding="utf-8") as file:
+            file.write(f"# Task: {task_name}\n\n")
+            file.write(spec)
+
+
+# -------------------- Coding Cycle --------------------
+
+def coder_router(state: CodingCycleState, messages_key: str = "coder_messages"):
+    logger = logging.LoggerAdapter(base_logger, extra={'arxiv_id': state.paper_arxiv_id, 'router': 'coder_router'})
+
+    if state.coder_task_done:
+        return 'tester'
+
+    if isinstance(state, list):
+        ai_message = state[-1]
+    elif (isinstance(state, dict) and (messages := state.get(messages_key, []))) or (messages := getattr(state, messages_key, [])):
+        ai_message = messages[-1]
+    else:
+        msg = f"No messages found in input state to tool_edge: {state}"
+        raise ValueError(msg)
+
+    if hasattr(ai_message, 'tool_calls') and len(ai_message.tool_calls) > 0:
+        return 'coder_tools'
+
+    else:
+        logger.warning("⚠️ This should not happen logically. Check the trace for why its happening. Routing to coder itself")
+        return 'coder'
+
+
+def tester_router(state: CodingCycleState, messages_key: str = 'tester_messages'):
+    logger = logging.LoggerAdapter(base_logger, extra={'arxiv_id': state.paper_arxiv_id, 'router': 'tester_router'})
+
+    if isinstance(state, list):
+        ai_message: AIMessage = state[-1]
+    elif (isinstance(state, dict) and (messages := state.get(messages_key, []))) or (messages := getattr(state, messages_key, [])):
+        ai_message = messages[-1]
+    else:
+        msg = f"No messages found in input state to tool_edge: {state}"
+        raise ValueError(msg)
+
+    if hasattr(ai_message, 'tool_calls') and len(ai_message.tool_calls) > 0:
+        # there is a tool call
+        for tc in ai_message.tool_calls:
+            if tc.get('name') == 'tester_task_done':
+                # end task is called
+                if tc.get('args').get('route') == 'test_pass':
+                    return '__end__'
+                elif tc.get('args').get('route') == 'report_to_coder':
+                    return 'coder'
+        return 'tester_tools'
+
+    else:
+        logger.warning("⚠️ This should not happen logically. Check the trace for why its happening. Routing to tester itself")
+        return 'tester'
+
+async def coding_cycle(paper_arxiv_id: str):
+    graph_builder = StateGraph(CodingCycleState)
+
+    # add nodes
+    graph_builder.add_node("coder", coder)
+    graph_builder.add_node("tester", tester)
+    graph_builder.add_node("coder_tools", ToolNode(tools=CODER_TOOLS, messages_key='coder_messages'))
+    graph_builder.add_node("tester_tools", ToolNode(tools=TESTER_TOOLS, messages_key='tester_messages'))
+
+    # add edges
+    graph_builder.add_edge(START, 'coder')
+    graph_builder.add_conditional_edges(
+        'coder',
+        coder_router,
+        {
+            'tester': 'tester',
+            'coder_tools': 'coder_tools',
+            'coder': 'coder' # The case that should not happen
+        }
+    )
+    graph_builder.add_conditional_edges(
+        'tester',
+        tester_router,
+        {
+            'tester_tools': 'tester_tools',
+            'coder': 'coder',
+            '__end__': '__end__',
+            'tester': 'tester', # The case that should not happen
+        }
+    )
+    graph_builder.add_edge('coder_tools', 'coder')
+    graph_builder.add_edge('tester_tools', 'tester')
+
+
+    graph = graph_builder.compile()
+
+    # get the graph image
+    try:
+        function_name = sys._getframe().f_code.co_name
+        png_bytes = graph.get_graph().draw_mermaid_png()
+        with open(f".graphs/graph_structure_{function_name}.png", "wb") as f:
+            f.write(png_bytes)
+        print(f"Graph successfully saved to .graphs/graph_structure_{function_name}.png!")
+    except Exception as e:
+        print(f"Could not generate PNG: {e}")
+
+
+    # state = CodingCycleState(
+    #     paper_arxiv_id=paper_arxiv_id,
+    #     current_task_name='task_detail',
+    #     current_task_spec=task_detail,
+    #     coder_task_done=False,
+    #     test_task_done=False,
+    #     task_done=False,
+    # )
+
+    # response = await graph.ainvoke(
+    #     state
+    # )
+
+    # return response
+    
+
+    
 
 if __name__ == "__main__":
     # insure some folders exist
