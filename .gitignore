@@ -25,4 +25,5 @@ graph_structure.png
 .graphs
 ADR.md
 .workspace_sandbox/
+workspace_sandbox/
 test.ipynb

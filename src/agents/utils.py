@@ -9,6 +9,7 @@ import logging
 import subprocess
 from pathlib import Path
 from typing import Optional
+import os
 
 base_logger = get_logger(__name__)
 
@@ -313,14 +314,44 @@ def get_task(task_name: str):
     with open(f"{settings.coding_cycle_config.coding_workspace_dir}/tasks/{task_name}.md", "r") as f:
         return f.read()
 
+def _get_git_env(repo_dir: Path) -> dict:
+    abs_repo_dir = repo_dir.resolve()
+    env = os.environ.copy()
+    env["GIT_DIR"] = str(abs_repo_dir / ".git")
+    env["GIT_WORK_TREE"] = str(abs_repo_dir)
+    return env
+
 
 def _run_git(args: list[str], cwd: Path, task_name: str, action: str) -> bool:
     try:
-        subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True, text=True)
+        subprocess.run(
+            ["git", *args],
+            cwd=cwd,
+            check=True,
+            capture_output=True,
+            text=True,
+            env=_get_git_env(cwd),
+        )
         return True
     except subprocess.CalledProcessError as exc:
         base_logger.error(f"git {action} failed for task '{task_name}': {exc.stderr}")
         return False
+
+
+def _ensure_git_repo(repo_dir: Path):
+    """Ensure the workspace has its own isolated git repository so we don't accidentally commit to the main project."""
+    abs_repo_dir = repo_dir.resolve()
+    git_dir = abs_repo_dir / ".git"
+
+    if not git_dir.exists():
+        abs_repo_dir.mkdir(parents=True, exist_ok=True)
+        # 1. Run 'git init' standard without env vars to create .git safely
+        subprocess.run(["git", "init"], cwd=abs_repo_dir, capture_output=True, check=True)
+
+        # 2. Configure user details using explicit sandbox GIT_DIR env
+        env = _get_git_env(abs_repo_dir)
+        subprocess.run(["git", "config", "user.name", "Agent Sandbox"], cwd=abs_repo_dir, capture_output=True, env=env)
+        subprocess.run(["git", "config", "user.email", "agent@sandbox.local"], cwd=abs_repo_dir, capture_output=True, env=env)
 
 
 def git_commit_task(task_name: str) -> Optional[str]:
@@ -328,8 +359,15 @@ def git_commit_task(task_name: str) -> Optional[str]:
     each task is fully committed or fully dropped before the next one starts,
     so 'everything dirty right now' == 'this task's changes'."""
     repo_dir = settings.coding_cycle_config.coding_workspace_dir
+    _ensure_git_repo(repo_dir)
 
-    status = subprocess.run(["git", "status", "--porcelain"], cwd=repo_dir, capture_output=True, text=True)
+    status = subprocess.run(
+        ["git", "status", "--porcelain"],
+        cwd=repo_dir,
+        capture_output=True,
+        text=True,
+        env=_get_git_env(repo_dir),
+    )
     if not status.stdout.strip():
         base_logger.warning(f"Nothing to commit for task '{task_name}'.")
         return None
@@ -339,7 +377,13 @@ def git_commit_task(task_name: str) -> Optional[str]:
     if not _run_git(["commit", "-m", f"checkpoint: {task_name} passed tests"], repo_dir, task_name, "commit"):
         return None
 
-    result = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo_dir, capture_output=True, text=True)
+    result = subprocess.run(
+        ["git", "rev-parse", "HEAD"],
+        cwd=repo_dir,
+        capture_output=True,
+        text=True,
+        env=_get_git_env(repo_dir),
+    )
     sha = result.stdout.strip()
     base_logger.info(f"Committed '{task_name}' at {sha}")
     return sha
@@ -350,6 +394,8 @@ def git_drop_task_changes(task_name: str) -> bool:
     a per-task checkpoint, 'reset to HEAD' == 'drop only this task's work' —
     doesn't touch anything from prior committed tasks."""
     repo_dir = settings.coding_cycle_config.coding_workspace_dir
+    _ensure_git_repo(repo_dir)
+
     # covers modified tracked files + removes untracked new files
     ok = _run_git(["checkout", "--", "."], repo_dir, task_name, "checkout (drop tracked changes)")
     ok = _run_git(["clean", "-fd"], repo_dir, task_name, "clean (drop untracked files)") and ok

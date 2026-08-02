@@ -103,7 +103,10 @@ class FileToolkit:
 
     def _resolve(self, path: str) -> Path:
         """Resolve `path` relative to root_dir and verify it doesn't escape it."""
-        candidate = (Path(self.root_dir) / path).resolve()
+        try:
+            candidate = (Path(self.root_dir) / path).resolve()
+        except OSError as e:
+            raise FileToolError(f"Invalid path format: {str(e)}")
         try:
             candidate.relative_to(self.root_dir)
         except ValueError:

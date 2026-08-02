@@ -5,7 +5,8 @@ import logging
 from typing import Annotated, List, Union, Optional, Tuple, Literal
 
 from langchain.tools import InjectedState
-from langchain_core.tools import tool, StructuredTool
+from langchain_core.tools import tool, StructuredTool, InjectedToolCallId
+from langchain_core.messages import ToolMessage
 from langgraph.types import Command
 from pydantic import Field
 from tavily import AsyncTavilyClient
@@ -249,7 +250,9 @@ def build_file_tools(toolkit: FileToolkit, tool_list: list = None) -> List[Struc
             description=(
                 "Run a Python script or pytest suite in a disposable sandboxed container. "
                 "Use runner='python' to execute a script normally, or runner='pytest' to run tests. "
-                "The path can be a specific file or a directory (e.g., '.')."
+                "CRITICAL: For runner='python', the path MUST be a specific python file (e.g., 'main.py'). DO NOT pass '.' to python. "
+                "CRITICAL: The `path` parameter MUST be a valid file or directory path. NEVER pass raw Python code, bash scripts, or heredocs (e.g., `<< EOF`) into the path. "
+                "For runner='pytest', the path can be a specific file or a directory (e.g., '.')."
             ),
             func=_safe(toolkit.run_code),
             args_schema=RunCodeArgs,
@@ -391,6 +394,7 @@ def manager_tier2_router(
 @tool
 def write_task(
     dag: Annotated[dict[str, list[str]], InjectedState('dag')],
+    tool_call_id: Annotated[str, InjectedToolCallId],
     task_name: str = Field(description="Task Name"),
     task_spec: str = Field(description="The details of the task. Follow the same structure as the task you've read"),
     dependencies: list[str] = Field(default_factory=list, description="List of task names this task depends on. Use an empty list if this task has no dependencies."),
@@ -424,9 +428,11 @@ def write_task(
         logger.warning(f"⚠️ DAG is cyclic. The task continues, but you'd better take a look at it if it persists in later stages.\nError: {exc}")
 
     # ── 3. Persist updated DAG + record the new task name in state ──────────
+    tool_msg = ToolMessage(content=f"Task {task_name} written to {task_file}", tool_call_id=tool_call_id)
     return Command(update={
         "dag": updated_dag,
         "new_created_task_list": [task_name],
+        "manager_messages": [tool_msg]
     })
 
 
