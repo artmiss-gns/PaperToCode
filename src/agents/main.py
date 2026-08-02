@@ -547,29 +547,34 @@ async def task_eval(paper_arxiv_id):
 def coder_router(state: CodingCycleState, messages_key: str = "coder_messages"):
     logger = logging.LoggerAdapter(base_logger, extra={'arxiv_id': state.paper_arxiv_id, 'router': 'coder_router'})
 
-    if state.coder_route_decision == 'coder_task_done':
-        return 'tester'
-    elif state.coder_route_decision == 'report_to_manager':
-        return 'manager'
-
     messages = getattr(state, messages_key, []) if hasattr(state, messages_key) else state.get(messages_key, [])
     if messages and hasattr(messages[-1], 'tool_calls') and len(messages[-1].tool_calls) > 0:
+        for tc in messages[-1].tool_calls:
+            if tc.get('name') == 'coder_router':
+                if tc.get('args')['route'] == 'coder_task_done':
+                    return 'tester'
+                elif tc.get('args')['route'] == 'report_to_manager':
+                    return 'manager'
         return 'coder_tools'
     else:
+        logger.warning("⚠️ This case should not happen logically. routing to coder.")
         return 'coder'
 
 def tester_router(state: CodingCycleState, messages_key: str = 'tester_messages'):
     logger = logging.LoggerAdapter(base_logger, extra={'arxiv_id': state.paper_arxiv_id, 'router': 'tester_router'})
-
-    if state.tester_route_decision == 'test_pass':
-        return 'manager'
-    elif state.tester_route_decision == 'report_to_coder':
-        return 'coder'
     
-    messages = getattr(state, messages_key, []) if hasattr(state, messages_key) else state.get(messages_key, [])
+    messages:list[AIMessage] = getattr(state, messages_key, []) if hasattr(state, messages_key) else state.get(messages_key, [])
     if messages and hasattr(messages[-1], 'tool_calls') and len(messages[-1].tool_calls) > 0:
+        # there is a tool call
+        for tc in messages[-1].tool_calls:
+            if tc.get('name') == 'tester_router':
+                if tc.get('args')['test_pass']:
+                    return 'manager'
+                else:
+                    return 'coder'
         return 'tester_tools'
     else:
+        logger.warning("⚠️ This case should not happen logically. routing to tester.")
         return 'tester'
 
 def manager_router(state: CodingCycleState, messages_key: str = 'manager_messages'):
@@ -693,7 +698,7 @@ if __name__ == "__main__":
     # asyncio.run(detailed_task_writer())
     # asyncio.run(task_eval(paper_arxiv_id))
     asyncio.run(coding_cycle(paper_arxiv_id=paper_arxiv_id))
-
+    # CRITICAL: Add GraphRecursionError  and Checkpointing for HumanInTheLoop for  recursion limit.
 
 
 # TODO: Add explicit Error Handling

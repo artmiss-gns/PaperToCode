@@ -86,7 +86,6 @@ def get_deepseek_v4_flash(temperature=None, extra_body: dict = None, client: Lit
     else:
         return ChatOpenAI(**client_kwargs)
 
-
 # tencent/hy3:free
 # openai/gpt-oss-120b:free
 # poolside/laguna-m.1:free
@@ -164,15 +163,16 @@ def get_chatopenai_client(
     return ChatOpenAI(**client_kwargs)
 
 
+# qwen/qwen3.7-flash
 def get_openrouter_client(
-    model: str = 'qwen/qwen3.7-flash', # default model
+    model: str = '~deepseek/deepseek-v4-flash-latest', # default model
     temperature: Optional[float] = None,
     max_tokens: Optional[int] = None,
     top_p: Optional[float] = None,
     reasoning_effort: Optional[Literal["none", "minimal", "low", "medium", "high", "xhigh", "max"]] = None,
     exclude_reasoning: bool = False,
     timeout: Optional[float] = None,
-    max_retries: Optional[int] = None,
+    max_retries: Optional[int] = 5,
     # provider_order: Optional[list[str]] = None,
     extra_model_kwargs: Optional[Dict[str, Any]] = None,
 ) -> ChatOpenRouter:
@@ -257,5 +257,13 @@ OPENROUTER_MODEL_DEFAULTS = {
                 "allow_fallbacks": True
             }
         }
-    }
+    },
+    "qwen/qwen3.7-flash": {
+        "extra_body": {
+            "provider": {
+                "sort": "throughput",
+                "allow_fallbacks": True,
+            }
+        }
+    },
 }
