@@ -58,3 +58,19 @@ class FormattedDesign(BaseModel):
     global_io_contract: str = Field(description="The '## Global I/O Contract' section, verbatim.")
     assumptions: list[Assumption] = Field(description="Each bullet from '## Assumptions Requiring Verification'.")
     tasks: dict[str, TaskSpec] = Field(description="Every task from '## Task List', keyed by task name.")
+
+
+# ------------- Codding Cycle -------------
+class ManagerDonePhaseTaskList(BaseModel):
+    task_list: list[str] = Field(description='task list with the corrected order. the first element will be the next running task')
+
+
+class DAG_Schema(BaseModel):
+    reasoning: str = Field(
+        ...,
+        description="Reasoning over all the tasks and dependencies, updating the dependencies based on the new task."
+    )
+    dag: dict[str, list[str]] = Field(
+        ...,
+        description="The updated DAG."
+    )

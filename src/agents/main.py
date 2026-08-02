@@ -37,7 +37,7 @@ from src.agents.state_schemas import (
     CodingCycleState,
 )
 from src.agents.tools.tools import rag_search_tool, submit_verdict, web_search_tavily
-from src.agents.tools.registry import CODER_TOOLS, TESTER_TOOLS
+from src.agents.tools.registry import CODER_TOOLS, TESTER_TOOLS, MANAGER_TOOLS
 from src.agents.utils import extract_section, ingest_paper
 from src.core.clients import _close_qdrant_client
 from src.core.logger import get_logger
@@ -547,82 +547,97 @@ async def task_eval(paper_arxiv_id):
 def coder_router(state: CodingCycleState, messages_key: str = "coder_messages"):
     logger = logging.LoggerAdapter(base_logger, extra={'arxiv_id': state.paper_arxiv_id, 'router': 'coder_router'})
 
-    if state.coder_task_done:
+    if state.coder_route_decision == 'coder_task_done':
         return 'tester'
+    elif state.coder_route_decision == 'report_to_manager':
+        return 'manager'
 
-    if isinstance(state, list):
-        ai_message = state[-1]
-    elif (isinstance(state, dict) and (messages := state.get(messages_key, []))) or (messages := getattr(state, messages_key, [])):
-        ai_message = messages[-1]
-    else:
-        msg = f"No messages found in input state to tool_edge: {state}"
-        raise ValueError(msg)
-
-    if hasattr(ai_message, 'tool_calls') and len(ai_message.tool_calls) > 0:
+    messages = getattr(state, messages_key, []) if hasattr(state, messages_key) else state.get(messages_key, [])
+    if messages and hasattr(messages[-1], 'tool_calls') and len(messages[-1].tool_calls) > 0:
         return 'coder_tools'
-
     else:
-        logger.warning("⚠️ This should not happen logically. Check the trace for why its happening. Routing to coder itself")
         return 'coder'
-
 
 def tester_router(state: CodingCycleState, messages_key: str = 'tester_messages'):
     logger = logging.LoggerAdapter(base_logger, extra={'arxiv_id': state.paper_arxiv_id, 'router': 'tester_router'})
 
-    if isinstance(state, list):
-        ai_message: AIMessage = state[-1]
-    elif (isinstance(state, dict) and (messages := state.get(messages_key, []))) or (messages := getattr(state, messages_key, [])):
-        ai_message = messages[-1]
-    else:
-        msg = f"No messages found in input state to tool_edge: {state}"
-        raise ValueError(msg)
-
-    if hasattr(ai_message, 'tool_calls') and len(ai_message.tool_calls) > 0:
-        # there is a tool call
-        for tc in ai_message.tool_calls:
-            if tc.get('name') == 'tester_task_done':
-                # end task is called
-                if tc.get('args').get('route') == 'test_pass':
-                    return '__end__'
-                elif tc.get('args').get('route') == 'report_to_coder':
-                    return 'coder'
+    if state.tester_route_decision == 'test_pass':
+        return 'manager'
+    elif state.tester_route_decision == 'report_to_coder':
+        return 'coder'
+    
+    messages = getattr(state, messages_key, []) if hasattr(state, messages_key) else state.get(messages_key, [])
+    if messages and hasattr(messages[-1], 'tool_calls') and len(messages[-1].tool_calls) > 0:
         return 'tester_tools'
-
     else:
-        logger.warning("⚠️ This should not happen logically. Check the trace for why its happening. Routing to tester itself")
         return 'tester'
+
+def manager_router(state: CodingCycleState, messages_key: str = 'manager_messages'):
+    logger = logging.LoggerAdapter(base_logger, extra={'arxiv_id': state.paper_arxiv_id, 'router': 'manager_router'})
+    # NOTE: Most of the routing happens inside the node via the state fields. Its an interesting point to compare with previous ways later.
+    # TODO: Its actually a good idea to review this type of design ( routing based on tool calls ) later.
+ 
+    messages = getattr(state, messages_key, []) if hasattr(state, messages_key) else state.get(messages_key, [])
+    if messages and hasattr(messages[-1], 'tool_calls') and len(messages[-1].tool_calls) > 0:
+        # ALL tool calls (even manager_router) must be executed by manager_tools so the LLM gets a ToolMessage back.
+        return 'manager_tools'
+
+    if state.all_tasks_done:
+        return '__end__'
+
+    if state.pop_new_task:
+        return 'manager'
+        
+    if state.manager_route_decision == 'tier2' and state.manager_tier2_router_decision == 'done':
+        return 'manager'
+
+    return 'coder'
 
 async def coding_cycle(paper_arxiv_id: str):
     graph_builder = StateGraph(CodingCycleState)
 
     # add nodes
+    graph_builder.add_node('manager', manager)
     graph_builder.add_node("coder", coder)
     graph_builder.add_node("tester", tester)
+    graph_builder.add_node("manager_tools", ToolNode(tools=MANAGER_TOOLS, messages_key='manager_messages'))
     graph_builder.add_node("coder_tools", ToolNode(tools=CODER_TOOLS, messages_key='coder_messages'))
     graph_builder.add_node("tester_tools", ToolNode(tools=TESTER_TOOLS, messages_key='tester_messages'))
 
     # add edges
-    graph_builder.add_edge(START, 'coder')
+    graph_builder.add_edge(START, 'manager')
+    graph_builder.add_conditional_edges(
+        'manager',
+        manager_router,
+        {
+            'manager_tools': 'manager_tools',
+            'manager': 'manager',
+            'coder': 'coder',
+            '__end__': '__end__',
+        }
+    )
+    graph_builder.add_edge('manager_tools', 'manager')
+
     graph_builder.add_conditional_edges(
         'coder',
         coder_router,
         {
+            'manager': 'manager',
             'tester': 'tester',
             'coder_tools': 'coder_tools',
-            'coder': 'coder' # The case that should not happen
         }
     )
+    graph_builder.add_edge('coder_tools', 'coder')
+
     graph_builder.add_conditional_edges(
         'tester',
         tester_router,
         {
-            'tester_tools': 'tester_tools',
+            'manager': 'manager',
             'coder': 'coder',
-            '__end__': '__end__',
-            'tester': 'tester', # The case that should not happen
+            'tester_tools': 'tester_tools',
         }
     )
-    graph_builder.add_edge('coder_tools', 'coder')
     graph_builder.add_edge('tester_tools', 'tester')
 
 
@@ -645,7 +660,7 @@ async def coding_cycle(paper_arxiv_id: str):
     #     current_task_spec=task_detail,
     #     coder_task_done=False,
     #     test_task_done=False,
-    #     task_done=False,
+    #     pop_new_task=True # to pop the first task
     # )
 
     # response = await graph.ainvoke(
@@ -654,6 +669,7 @@ async def coding_cycle(paper_arxiv_id: str):
 
     # return response
     
+    return graph
 
     
 
@@ -675,8 +691,9 @@ if __name__ == "__main__":
     # asyncio.run(plannerB_gap_filler(paper_arxiv_id))
     # asyncio.run(plannerB_design())
     # asyncio.run(detailed_task_writer())
+    # asyncio.run(task_eval(paper_arxiv_id))
+    asyncio.run(coding_cycle(paper_arxiv_id=paper_arxiv_id))
 
-    asyncio.run(task_eval(paper_arxiv_id))
 
 
 # TODO: Add explicit Error Handling

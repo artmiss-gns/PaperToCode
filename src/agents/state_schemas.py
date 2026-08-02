@@ -1,8 +1,9 @@
 from pydantic import BaseModel, Field
 from langchain_core.messages import BaseMessage
-from typing import Annotated, Any
+from typing import Annotated, Any, Optional, Literal
 from langgraph.graph.message import add_messages
 import operator
+
 
 class PlannerAState(BaseModel):
     paper_arxiv_id: str
@@ -83,17 +84,40 @@ class PlannerBTaskEvalState(BaseModel):
     is_task_eval_final_round: bool = False
 
 class CodingCycleState(BaseModel):
+    # --- Core Context ---
     paper_arxiv_id: str
+    dag: dict[str, list[str]] = Field(default_factory=dict)
+    # NOTE: the task run order is not based on the DAG, its based on the task_queue. DAG is only used to check dependencies
+    task_queue: list = Field(default_factory=list)
+    current_task_name: str = ""
+    current_task_spec: str = ""
+    all_tasks_done: bool = False
+
+    # --- Message Histories ---
     manager_messages: Annotated[list[BaseMessage], add_messages] = Field(default_factory=list)
     coder_messages: Annotated[list[BaseMessage], add_messages] = Field(default_factory=list)
     tester_messages: Annotated[list[BaseMessage], add_messages] = Field(default_factory=list)
-    task_stack: list = Field(default_factory=list)
-    task_done: bool = True
-    coder_task_done: bool = False
-    test_task_done: bool = False
-    current_task_name: str = ""
-    current_task_spec: str = ""
+
+    # --- Communication Channels ---
+    coder_message_to_manager: str = ""
+    manager_response_to_coder: str = ""
     tester_fix_request: str = ""
+
+    # --- Manager State ---
+    manager_route_decision: Optional[Literal['tier1', 'tier2', ""]] = "" # it should match with tools/manager_router route options
+    manager_tier2_router_decision: Optional[Literal['new_task_design', 'fix_other_task_spec', 'done', '']] = "" # it should match with tools/manager_tier2_router route options
+    new_created_task_list: Annotated[list[str], operator.add] = Field(default_factory=list)
+    manager_dag_rebuild: bool = False # to rebuild the DAG in the Task Done phase of manager
+    pop_new_task: bool = True # to pop new task. Used in some special cases, like Tier 2 in manager
+    task_done: bool = False # when a task written by coder works and test passes ( the main task running in the workflow)
+
+    # --- Coder State ---
+    coder_route_decision: Optional[Literal['coder_task_done', 'report_to_manager', ""]] = "" # it should match with tools/coder_router route options
+
+    # --- Tester State ---
+    tester_route_decision: Optional[Literal['test_pass', 'report_to_coder', ""]] = "" # it should match with tools/tester_router route options
+
+    # --- Rounds / Limits ---
     coder_round: int = 1 # how many times coder can call tools, run, analyze... . It is added to prevent infinite-loops of run and fix
     tester_round: int = 1
     coder_tester_round: int = 0 # coder tester calls limit

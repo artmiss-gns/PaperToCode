@@ -6,6 +6,9 @@ from src.rag.vectore_store import PaperRetriever, PaperVectorStore
 from src.core.config import settings
 from src.core.logger import get_logger
 import logging
+import subprocess
+from pathlib import Path
+from typing import Optional
 
 base_logger = get_logger(__name__)
 
@@ -303,3 +306,51 @@ def validate_design_dag(base_design) -> dict:
         }
 
     return _validate_dag(base_design)
+
+
+def get_task(task_name: str):
+    """Gets a task based on it's name from file"""
+    with open(f"{settings.coding_cycle_config.coding_workspace_dir}/tasks/{task_name}.md", "r") as f:
+        return f.read()
+
+
+def _run_git(args: list[str], cwd: Path, task_name: str, action: str) -> bool:
+    try:
+        subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True, text=True)
+        return True
+    except subprocess.CalledProcessError as exc:
+        base_logger.error(f"git {action} failed for task '{task_name}': {exc.stderr}")
+        return False
+
+
+def git_commit_task(task_name: str) -> Optional[str]:
+    """Checkpoint commit. Commits whatever is currently dirty — safe because
+    each task is fully committed or fully dropped before the next one starts,
+    so 'everything dirty right now' == 'this task's changes'."""
+    repo_dir = settings.coding_cycle_config.coding_workspace_dir
+
+    status = subprocess.run(["git", "status", "--porcelain"], cwd=repo_dir, capture_output=True, text=True)
+    if not status.stdout.strip():
+        base_logger.warning(f"Nothing to commit for task '{task_name}'.")
+        return None
+
+    if not _run_git(["add", "-A"], repo_dir, task_name, "add"):
+        return None
+    if not _run_git(["commit", "-m", f"checkpoint: {task_name} passed tests"], repo_dir, task_name, "commit"):
+        return None
+
+    result = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo_dir, capture_output=True, text=True)
+    sha = result.stdout.strip()
+    base_logger.info(f"Committed '{task_name}' at {sha}")
+    return sha
+
+
+def git_drop_task_changes(task_name: str) -> bool:
+    """Discard uncommitted changes for the current task. Since each commit is
+    a per-task checkpoint, 'reset to HEAD' == 'drop only this task's work' —
+    doesn't touch anything from prior committed tasks."""
+    repo_dir = settings.coding_cycle_config.coding_workspace_dir
+    # covers modified tracked files + removes untracked new files
+    ok = _run_git(["checkout", "--", "."], repo_dir, task_name, "checkout (drop tracked changes)")
+    ok = _run_git(["clean", "-fd"], repo_dir, task_name, "clean (drop untracked files)") and ok
+    return ok

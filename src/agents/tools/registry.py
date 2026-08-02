@@ -11,11 +11,19 @@ different FileToolkit instances, read-provenance tracking silently splits
 across two toolkits that don't know about each other.
 """
 
-from src.core.config import settings
 from src.agents.tools.file_ops import FileToolkit
-from src.agents.tools.tools import build_file_tools
+from src.agents.tools.tools import build_file_tools, manager_tier2_router
 from src.agents.tools.tools import add_sandbox_dependency
-from src.agents.tools.tools import coder_task_done, tester_task_done
+from src.agents.tools.tools import (
+    coder_router,
+    log_project_update,
+    manager_router,
+    rag_search_tool,
+    tester_router,
+    web_search_tavily,
+    write_task
+)
+from src.core.config import settings
 
 
 _ROOT_DIR = settings.coding_cycle_config.coding_workspace_dir
@@ -23,17 +31,23 @@ _FILE_TOOL_NAMES = [
     'read_file', 'write_file', 'edit_file', 'multi_edit',
     'list_directory', 'delete_file', 'grep', 'run_code',
 ]
-# ! Make sure the tool list here matches the tools that are defined in the build_file_tools
 
+# ! Make sure the tool list here matches the tools that are defined in the build_file_tools. 
 # ---- Manager toolkit
-
+manager_file_toolkit = FileToolkit(root_dir=_ROOT_DIR, max_grep_results=5)
+_manager_file_tools = build_file_tools(toolkit=manager_file_toolkit, tool_list=None) # tool list is None, hence the manager has access to all tools
+MANAGER_FILE_TOOLS = [*_manager_file_tools]
+MANAGER_TOOLS = MANAGER_FILE_TOOLS.copy() + [
+    add_sandbox_dependency, rag_search_tool, web_search_tavily, manager_router, manager_tier2_router, 
+    write_task, log_project_update,
+]
 
 # ---- Coder FileKit toolkit
 coder_file_toolkit = FileToolkit(root_dir=_ROOT_DIR, max_grep_results=10)
 _coder_file_tools = build_file_tools(toolkit=coder_file_toolkit, tool_list=_FILE_TOOL_NAMES)
-CODER_TOOLS = [*_coder_file_tools, add_sandbox_dependency, coder_task_done]
+CODER_TOOLS = [*_coder_file_tools, add_sandbox_dependency, coder_router]
 
 # ---- Tester FileKit toolkit
 tester_file_toolkit = FileToolkit(root_dir=_ROOT_DIR, max_grep_results=10)
 _tester_file_tools = build_file_tools(toolkit=tester_file_toolkit, tool_list=_FILE_TOOL_NAMES)
-TESTER_TOOLS = [*_tester_file_tools, add_sandbox_dependency, tester_task_done]
+TESTER_TOOLS = [*_tester_file_tools, add_sandbox_dependency, tester_router]

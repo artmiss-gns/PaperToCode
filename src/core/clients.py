@@ -165,7 +165,7 @@ def get_chatopenai_client(
 
 
 def get_openrouter_client(
-    model: str,
+    model: str = 'qwen/qwen3.7-flash', # default model
     temperature: Optional[float] = None,
     max_tokens: Optional[int] = None,
     top_p: Optional[float] = None,

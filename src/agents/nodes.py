@@ -1,6 +1,7 @@
 import logging
 import json
 import re
+from pathlib import Path
 
 from langchain.messages import AIMessage
 from langchain_core.messages import HumanMessage, SystemMessage, ToolMessage
@@ -24,12 +25,15 @@ from src.agents.prompts import (
     MANAGER_SYSTEM_PROMPT,
     CODER_SYSTEM_PROMPT,
     TESTER_SYSTEM_PROMPT,
+    MANAGER_ESCALATION_SUMMARY_SYSTEM_PROMPT,
 )
 from src.agents.schemas import (
     FilterOutput,
     PlannerA_LocalGapFillingAgentOutput,
     PlannerB_GlobalGapFillingOutput,
     FormattedDesign,
+    ManagerDonePhaseTaskList,
+    DAG_Schema,
 )
 from src.agents.state_schemas import (
     PlannerAState,
@@ -40,21 +44,32 @@ from src.agents.state_schemas import (
     PlannerBTaskEvalState,
     CodingCycleState,
 )
-from src.agents.utils import extract_design_dag, get_execution_waves, validate_design_dag
+from src.agents.utils import (
+    extract_design_dag,
+    get_execution_waves,
+    validate_design_dag,
+    get_task,
+    git_commit_task,
+    git_drop_task_changes,
+)
 from src.agents.tools.tools import(
     rag_search_tool,
     web_search_tavily,
     submit_verdict,
     build_file_tools,
     add_sandbox_dependency,
-    coder_task_done,
-    tester_task_done,
+    coder_router,
+    tester_router,
+    manager_router,
+    manager_tier2_router,
+    write_task,
+    log_project_update,
 )
 from src.agents.tools.registry import (
     coder_file_toolkit, CODER_TOOLS,
     tester_file_toolkit, TESTER_TOOLS,
+    manager_file_toolkit, MANAGER_FILE_TOOLS,
 )
-from src.agents.tools.file_ops import FileToolkit
 from src.core.clients import get_deepseek_v4_flash, get_chatopenai_client, get_openrouter_client
 from src.core.config import settings
 from src.core.logger import get_logger
@@ -779,32 +794,352 @@ async def plannerB_task_eval_fixer(state: PlannerBTaskEvalState):
 # -------------------------------- Coding Loop --------------------------------
 
 async def manager(state: CodingCycleState):
+    logger = logging.LoggerAdapter(base_logger, extra={"arxiv_id": state.paper_arxiv_id, "graph": "CodingCycle"})
+    logger.info(f"🤖 Manager Agent")
+    # logger.info(f"round {state.coder_round} out of {settings.coding_cycle_config.coder_round_limit}.")
+    # logger.info(f"coder-tester round {state.coder_tester_round} out of {settings.coding_cycle_config.coder_tester_round_limit}.")
 
-    # previous task is done, pop new task (also works for the first run)
-    if state.task_done:
-        task_name = state.task_stack.pop(0)
-        task_spec = state.tasks.get(task_name)
-
+    if state.pop_new_task:
+        # this special field is set to True in only special cases.
+        # for example when manager Tier 2 creates a new task
+        logger.info("📋 Manager - Popping new task from queue (pop_new_task=True)")
+        
+        if not state.task_queue:
+            logger.info("🎉 Manager - Task queue is empty! All coding tasks are complete.")
+            return {'all_tasks_done': True}
+            
+        task_name = state.task_queue.pop(0)
+        task_spec = get_task(task_name)
+        logger.info(f"📋 Manager - New task: {task_name}")
         return {
-            'task_stack': state.task_stack, # if new task is popped
+            'task_queue': state.task_queue,
             'current_task_name': task_name,
             'current_task_spec': task_spec,
             'task_done': False,
+            'pop_new_task': False,
+            'coder_round': 1,
+            'tester_round': 1,
+            'coder_tester_round': 0,
+
+            # clearing other arguments once more just in case
+            'manager_messages': Overwrite([]),
+            'coder_messages': Overwrite([]),
+            'tester_messages': Overwrite([]),
+            'new_created_task_list': Overwrite([]),
+            'manager_route_decision': '',
+            'manager_tier2_router_decision': '',
+            'manager_dag_rebuild': False,
+            'coder_task_done': False,
+            'test_task_done': False,
+            'tester_fix_request': '',
+            'coder_message_to_manager': '',
         }
-    else:
-        messages = [
-            SystemMessage(content=MANAGER_SYSTEM_PROMPT),
-        ]
+
+    elif state.task_done:
+        logger.info(f"✅ Manager - Task done: {state.current_task_name}. Committing and popping next task.")
+        # git commit
+        if state.current_task_name:
+            git_commit_task(state.current_task_name)
+
+        # previous task is done, commit the changes, and pop new task
+        if not state.task_queue:
+            logger.info("🎉 Manager - Task queue is empty! All coding tasks are complete.")
+            return {'all_tasks_done': True}
+
+        task_name = state.task_queue.pop(0)
+        task_spec = get_task(task_name)
+        logger.info(f"📋 Manager - Next task: {task_name}")
 
         return {
+            'task_queue': state.task_queue, # if new task is popped
+            'current_task_name': task_name,
+            'current_task_spec': task_spec,
+            'task_done': False,
+            'coder_round': 1,
+            'tester_round': 1,
+            'coder_tester_round': 0,
+
+            # clearing other arguments once more just in case
+            'pop_new_task': False,
+            'manager_messages': Overwrite([]),
+            'coder_messages': Overwrite([]),
+            'tester_messages': Overwrite([]),
+            'new_created_task_list': Overwrite([]),
+            'manager_route_decision': '',
+            'manager_tier2_router_decision': '',
+            'manager_dag_rebuild': False,
+            'coder_route_decision': '',
+            'tester_route_decision': '',
+            'tester_fix_request': '',
+            'coder_message_to_manager': '',
+        }
+
+    # ------------ coder is reporting to manager ------------
+
+    # ------- TIER 1 -> No new task is needed. Information/Answer is provided to the coder
+    elif state.manager_route_decision == 'tier1':
+        logger.info("🔵 Manager - Tier 1: Answering coder's query.")
+        messages = [
+            SystemMessage(content=MANAGER_SYSTEM_PROMPT),
+            HumanMessage("This is the Tier 1, No task design is needed, only answering the coder's query."),
+            *state.manager_messages,
+        ]
+        llm = get_openrouter_client(
+            exclude_reasoning=False,
+            reasoning_effort=settings.coding_cycle_config.manager_reasoning_effort,
+        )
+        tools = MANAGER_FILE_TOOLS.copy()
+        tools.extend(
+            [add_sandbox_dependency, rag_search_tool, web_search_tavily, log_project_update]
+        )
+        llm = llm.bind_tools(tools)
+
+        # answer of the question
+        response = await llm.ainvoke(
+            messages,
+            config={
+                "tags": ["coding-cycle", "manager/Tier 1 answer"],
+                "metadata": {"arxiv_id": state.paper_arxiv_id, "task_name": state.current_task_name},
+            },
+        )
+        
+        # just answer to the coder
+        return {
+            'manager_response_to_coder': response.content,
+            "manager_messages": [response],
             "coder_messages": Overwrite([]),
             "tester_messages": Overwrite([]),
             "task_done": False,
             "tester_fix_request": "",
-            'coder_round': 1,
-            'tester_round': 1,
-            'coder_tester_round': 1,
+            # rounds are NOT reset here: manager is just answering, coder/tester continue their current rounds
+            'manager_route_decision': '',
+            'manager_tier2_router_decision': '',
         }
+
+    # ------- TIER 2 -> Task Design
+    elif state.manager_route_decision == 'tier2' and state.manager_tier2_router_decision == 'new_task_design':
+        logger.info("🟠 Manager - Tier 2: Task Design phase.")
+
+        messages = [
+            SystemMessage(content=MANAGER_SYSTEM_PROMPT),
+            *state.manager_messages,
+            HumanMessage("This is the Tier 2, Task Design Phase."),
+        ]
+        llm = get_openrouter_client(
+            exclude_reasoning=False,
+            reasoning_effort=settings.coding_cycle_config.manager_reasoning_effort,
+        )
+        tools = MANAGER_FILE_TOOLS.copy()
+        tools.extend(
+            [rag_search_tool, web_search_tavily, add_sandbox_dependency, write_task, manager_tier2_router]
+        )
+        llm = llm.bind_tools(tools, strict=False)
+
+        response = await llm.ainvoke(
+            messages,
+            config={
+                "tags": ["coding-cycle", "manager/task design"],
+                "metadata": {"arxiv_id": state.paper_arxiv_id, "task_name": state.current_task_name},
+            },
+        )
+
+        # check for manager_tier2_router tool call
+        manager_tier2_router_decision = state.manager_tier2_router_decision
+        if (response.tool_calls):
+            for tc in response.tool_calls:
+                if tc["name"] == "manager_tier2_router":
+                    manager_tier2_router_decision = tc["args"]["route"]
+
+                    if len(response.tool_calls) > 1:
+                        logger.warning('⚠️ The agent calls more than one tool, but we are only considering the manager_router. THIS IS A BUG')
+                    break
+            # NOTE: The llm can choose the route=done, which shouldn't logically happen.
+            # TODO: Add a guardrail: if the LLM never calls manager_tier2_router, the loop won't terminate.
+
+        return {
+            'manager_messages': [response],
+            'manager_tier2_router_decision': manager_tier2_router_decision,
+        }
+
+    # ------- TIER 2 -> Fix Future/Past tasks
+    elif state.manager_route_decision == 'tier2' and state.manager_tier2_router_decision == 'fix_other_task_spec':
+        logger.info("🟠 Manager - Tier 2: Fixing future/past task specs.")
+        messages = [
+            SystemMessage(content=MANAGER_SYSTEM_PROMPT),
+            *state.manager_messages,
+            HumanMessage(f"The new tasks that are created:\n{state.new_created_task_list}"),
+            HumanMessage(f"DAG for your reference:\n{state.dag}"),
+        ]
+        llm = get_openrouter_client(
+            exclude_reasoning=False,
+            reasoning_effort=settings.coding_cycle_config.manager_reasoning_effort,
+        )
+        tools = MANAGER_FILE_TOOLS.copy()
+        tools.extend(
+            [rag_search_tool, web_search_tavily, add_sandbox_dependency, manager_tier2_router, log_project_update]
+        )
+        llm = llm.bind_tools(tools, strict=False)
+
+        response = await llm.ainvoke(
+            messages,
+            config={
+                "tags": ["coding-cycle", "manager/Fix Future or Past tasks"],
+                "metadata": {"arxiv_id": state.paper_arxiv_id, "task_name": state.current_task_name},
+            },
+        )
+
+        # check for manager_tier2_router tool call
+        manager_tier2_router_decision = state.manager_tier2_router_decision
+        if (response.tool_calls):
+            for tc in response.tool_calls:
+                if tc["name"] == "manager_tier2_router":
+                    manager_tier2_router_decision = tc["args"]["route"]
+
+                    if len(response.tool_calls) > 1:
+                        logger.warning('⚠️ The agent calls more than one tool, but we are only considering the manager_router. THIS IS A BUG')
+                    break
+            # NOTE: The llm can choose the route=done, which shouldn't logically happen.
+
+        return {
+            'manager_messages': [response],
+            'manager_tier2_router_decision': manager_tier2_router_decision,
+            'manager_dag_rebuild': True, # to rebuild the DAG in the next step
+        }
+
+    # ------- TIER 2 -> Task Done
+    elif state.manager_route_decision == 'tier2' and state.manager_tier2_router_decision == 'done':
+        logger.info("🟠 Manager - Tier 2: Task Done phase.")
+        if state.manager_dag_rebuild:
+            logger.info("🔧 Manager - Tier 2 Done: Rebuilding DAG.")
+            # fixing the DAG with the llm
+            # NOTE: since the tasks are now derived from the task_queue, there is no need to check for cycles.
+            # It is only used to check what tasks depend on each other
+            messages = [
+                SystemMessage(content=MANAGER_SYSTEM_PROMPT),
+                *state.manager_messages,
+                HumanMessage(f"Task Done phase. Fixing the DAG"),
+                HumanMessage(f"The current DAG:\n {state.dag}"),
+            ]
+
+            llm = get_openrouter_client(
+                exclude_reasoning=False,
+                reasoning_effort=settings.coding_cycle_config.manager_reasoning_effort,
+            )
+            llm = llm.with_structured_output(DAG_Schema, method='json_schema')
+
+            response = await llm.ainvoke(
+                messages,
+                config={
+                    "tags": ["coding-cycle", "manager/task done/DAG fix"],
+                    "metadata": {"arxiv_id": state.paper_arxiv_id, "task_name": state.current_task_name},
+                },
+            )
+            return {
+                'manager_dag_rebuild': False,
+                'dag': response.dag,
+            }
+
+        elif state.new_created_task_list:
+            logger.info(f"🔧 Manager - Tier 2 Done: Updating task queue with {len(state.new_created_task_list)} new task(s).")
+            messages = [
+                SystemMessage(content=MANAGER_SYSTEM_PROMPT),
+                *state.manager_messages,
+                HumanMessage(f"Task Done phase. Fixing the task queue."),
+                HumanMessage(f"The current task queue is:\n {state.task_queue}")
+            ]
+
+            llm = get_openrouter_client(
+                exclude_reasoning=False,
+                reasoning_effort=settings.coding_cycle_config.manager_reasoning_effort,
+            )
+            llm = llm.with_structured_output(ManagerDonePhaseTaskList, method='json_schema')
+
+            response = await llm.ainvoke(
+                messages,
+                config={
+                    "tags": ["coding-cycle", "manager/task done"],
+                    "metadata": {"arxiv_id": state.paper_arxiv_id, "task_name": state.current_task_name},
+                },
+            )
+
+            new_task_queue = response.task_list
+
+            return {
+                'task_queue': new_task_queue,
+                'new_created_task_list': Overwrite([]),
+            }
+
+        else:
+            logger.info("✅ Manager - Tier 2 Done: DAG and task queue finalized.")
+            # after dag is re-created, and the task queue is updated
+            return {
+                'manager_route_decision': '',
+                'manager_tier2_router_decision': '',
+                'manager_response_to_coder': '',
+                'pop_new_task': True,
+                'manager_messages': Overwrite([]),
+                'coder_messages': Overwrite([]),
+                'tester_messages': Overwrite([]),
+                'tester_fix_request': "",
+                'coder_round': 1,
+                'tester_round': 1,
+                'coder_tester_round': 1,
+            }
+        # TODO: There should also be a limit on coder-manager calls for one task. (when its stuck)
+
+    # ------------ Routing decision -> Tier 1 or Tier 2 ------------
+    else:
+        logger.info(f"🔀 Manager - Routing decision phase. Coder query: {(state.coder_message_to_manager or "")[:100]!r}...")
+        messages = [
+            SystemMessage(content=MANAGER_SYSTEM_PROMPT),
+            HumanMessage("This is the routing decision phase."),
+            HumanMessage(content=f"Coder's query:\n{state.coder_message_to_manager}\n"),
+            *state.manager_messages,
+        ]
+
+        llm = get_openrouter_client(
+            # model="deepseek/deepseek-v4-flash",
+            exclude_reasoning=False,
+            reasoning_effort=settings.coding_cycle_config.manager_reasoning_effort,
+        )
+        tools = MANAGER_FILE_TOOLS.copy()
+        tools.extend(
+            [rag_search_tool, web_search_tavily, add_sandbox_dependency, manager_router, log_project_update]
+        )
+        llm = llm.bind_tools(tools, strict=False)
+
+        response = await llm.ainvoke(
+            messages,
+            config={
+                "tags": ["coding-cycle", "manager / Routing decision"],
+                "metadata": {"arxiv_id": state.paper_arxiv_id, "task_name": state.current_task_name},
+            },
+        )
+
+        # check for manager_router tool call
+        manager_route_decision = state.manager_route_decision
+        if (response.tool_calls):
+            for tc in response.tool_calls:
+                if tc["name"] == "manager_router":
+                    manager_route_decision = tc["args"]["route"]
+
+                    if manager_route_decision == 'tier2':
+                        # drop the changes from the last task,new task is going to be designed
+                        git_drop_task_changes(state.current_task_name)
+
+                    if len(response.tool_calls) > 1:
+                        logger.warning('⚠️ The agent calls more than one tool, but we are only considering the manager_router. THIS IS A BUG')
+                    break
+                
+        
+        return {
+            "manager_messages": [response],
+            'manager_route_decision': manager_route_decision,
+            'manager_tier2_router_decision': 'new_task_design' if manager_route_decision=='tier2' else '',
+            "task_done": False,
+        }
+        # after this, it will route to the manager first condition, popping the new task
+
 
 async def coder(state: CodingCycleState):
     logger = logging.LoggerAdapter(base_logger, extra={"arxiv_id": state.paper_arxiv_id, "graph": "CodingCycle"})
@@ -822,15 +1157,29 @@ async def coder(state: CodingCycleState):
     system_message += f"Coder-Tester Round {state.coder_tester_round} out of {settings.coding_cycle_config.coder_tester_round_limit}.\n"
 
     if is_final_coder_round:
-        system_message += "This is your last round. You should fix the remaining issues and call the task_done tool"
+        system_message += "This is your last round. Either call coder_router with route='coder_task_done' if you are satisfied, or route='report_to_manager' if you need help."
     if is_final_coder_tester_round:
         system_message += "This is the last coder-tester round."
+
+    # Inject changelog if it exists
+    changelog_path: Path = settings.coding_cycle_config.coding_workspace_dir / "changelog.md"
+    if changelog_path.exists():
+        system_message += f"\n\n--- GLOBAL PROJECT UPDATES & CONVENTIONS ---\n{changelog_path.read_text(encoding='utf-8')}\n---\n"
+
 
     messages = [
         SystemMessage(content=system_message),
         HumanMessage(content=f"The Task:\n{state.current_task_name}\n{state.current_task_spec}"),
         *state.coder_messages,
     ]
+
+    # Inject manager's answer if one was provided
+    if state.manager_response_to_coder:
+        messages.append(
+            HumanMessage(content=f"Manager's response to your query:\n\n{state.manager_response_to_coder}")
+        )
+
+    # TODO: add the log file to its context
     if state.tester_fix_request:
         messages.append(
             HumanMessage(
@@ -845,23 +1194,12 @@ async def coder(state: CodingCycleState):
     tools = CODER_TOOLS
     # NOTE: Do not define the tools here, define them in the registry.py file
 
-    # ? Should I remove this condition?
-    if is_final_coder_round:
-        tools = [coder_task_done]
-
     llm = get_chatopenai_client(
         # model="nvidia/nemotron-3-ultra-550b-a55b:free",
         model="deepseek/deepseek-v4-flash",
         exclude_reasoning=False,
         reasoning_effort=settings.coding_cycle_config.coder_reasoning_effort,
     )
-
-    # llm = get_openrouter_client(
-    #     # model="nvidia/nemotron-3-ultra-550b-a55b:free",
-    #     model="deepseek/deepseek-v4-flash",
-    #     exclude_reasoning=False,
-    #     reasoning_effort=settings.coding_cycle_config.coder_reasoning_effort,
-    # )
     llm = llm.bind_tools(tools)
 
     response: AIMessage = await llm.ainvoke(
@@ -872,17 +1210,57 @@ async def coder(state: CodingCycleState):
         },
     )
 
-    # check if task_done is called
-    is_task_done = any(tc["name"] == "coder_task_done" for tc in response.tool_calls)
+    # ----- Parse coder_router tool call
+    coder_route = ""
+    coder_message_to_manager = ""
+    for tc in response.tool_calls:
+        if tc["name"] == "coder_router":
+            coder_route = tc["args"].get("route")
+            coder_message_to_manager = tc["args"].get("coder_message_to_manager") or ""
+            break
+
+    # ----- Auto-escalate if round limit exceeded and coder didn't call the router
+    if is_final_coder_round and coder_route is None:
+        logger.warning("⚠️ Coder exceeded round limit without calling coder_router. Auto-escalating to manager.")
+        coder_route = "report_to_manager"
+
+        # Ask the LLM to summarize what went wrong, using the full coder context
+        summarizer_llm = get_openrouter_client(
+            exclude_reasoning=False,
+            reasoning_effort=settings.coding_cycle_config.coder_reasoning_effort,
+        )
+        summary_messages = [
+            SystemMessage(content=(MANAGER_ESCALATION_SUMMARY_SYSTEM_PROMPT)),
+            HumanMessage(content=f"Task: {state.current_task_name}\n\n{state.current_task_spec}"),
+            *state.coder_messages,
+            HumanMessage(content="Write the escalation report to the manager now."),
+        ]
+        summary_response = await summarizer_llm.ainvoke(
+            summary_messages,
+            config={
+                "tags": ["coding-cycle", "coder/auto-escalation-summary"],
+                "metadata": {"arxiv_id": state.paper_arxiv_id, "task_name": state.current_task_name},
+            },
+        )
+        coder_message_to_manager = summary_response.content
+        logger.info(f"📋 Auto-escalation summary generated: {coder_message_to_manager[:200]!r}...")
+
+
+    logger.info(f"🔀 Coder route: {coder_route!r}")
 
     return {
-        # 'coder_messages': [response] if not is_task_done else Overwrite([]),
         'coder_messages': [response],
-        'tester_messages': Overwrite([]), # clearing the tester messages. It is not done in its own state due to routing problems when the message history is cleared
-        'tester_round': 1, # reset the tester round to zero
-        'coder_task_done': is_task_done,
-        'coder_round': state.coder_round+1,
-        'coder_tester_round': state.coder_tester_round+1 if is_task_done else state.coder_tester_round
+        'manager_messages': Overwrite([]),  # reset the manager messages (a fresh manager context each time)
+        'tester_messages': Overwrite([]),   # clearing the tester messages
+        'tester_round': 1,                  # reset tester round whenever coder runs
+        'coder_route_decision': coder_route,
+        'coder_round': state.coder_round + 1,
+        'coder_tester_round': state.coder_tester_round + 1 if (coder_route=='coder_task_done') else state.coder_tester_round,
+        # manager reporting
+        'coder_message_to_manager': coder_message_to_manager if (coder_route=='report_to_manager') else "",
+        'manager_response_to_coder': "",   # clear the manager's previous answer once coder has seen it
+        'tester_route_decision': "",       # clear stale tester route
+        'tester_fix_request': "" if coder_route else state.tester_fix_request, # only reset when routing out of the coder
     }
     
 
@@ -902,9 +1280,15 @@ async def tester(state: CodingCycleState):
     system_message += f"Coder Tester Round {state.coder_tester_round} out of {settings.coding_cycle_config.coder_tester_round_limit}.\n"
 
     if is_final_tester_round:
-        system_message += "This is your last round. You should give the final feedback. and call the task_done tool"
+        system_message += "This is your last round. You should give the final feedback. and call the tester_router tool"
     if is_final_coder_tester_round:
         system_message += "This is the last coder-tester round."
+
+    # Inject changelog if it exists
+    changelog_path: Path = settings.coding_cycle_config.coding_workspace_dir / "changelog.md"
+    if changelog_path.exists():
+        system_message += f"\n\n--- GLOBAL PROJECT UPDATES & CONVENTIONS ---\n{changelog_path.read_text(encoding='utf-8')}\n---\n"
+
 
     messages = [
         SystemMessage(content=system_message),
@@ -927,7 +1311,7 @@ async def tester(state: CodingCycleState):
     # NOTE: Do not define the tools here, define them in the registry.py file
 
     if is_final_tester_round:
-        tools = [tester_task_done]
+        tools = [tester_router]
 
     # ----- setup llm
     llm = get_chatopenai_client(
@@ -953,13 +1337,19 @@ async def tester(state: CodingCycleState):
         },
     )
 
-    # check if task_done is called
-    tester_fix_request = "" # Default to empty
-    is_task_done = any(tc["name"] == "tester_task_done" for tc in response.tool_calls)
-    # ! is_task_done is basically useless in the tester, because the routing checks only the tool calls
+    # ----- Parse tester_router tool call
+    tester_fix_request = state.tester_fix_request
+    test_passed = False
 
-    if not is_task_done:
-        tester_fix_request = response.content
+    for tc in response.tool_calls:
+        if tc["name"] == "tester_router":
+            test_passed = tc["args"].get("test_pass", False)
+            if test_passed:
+                logger.info("✅ Tester - Test passed. Setting task_done=True for manager.")
+            else:
+                tester_fix_request = tc["args"].get("tester_message_to_coder") or ""
+                logger.info("❌ Tester - Test failed. Reporting to coder.")
+            break
 
     return {
         # 'tester_messages': [response] if not is_task_done else Overwrite([]),
@@ -967,6 +1357,7 @@ async def tester(state: CodingCycleState):
         'coder_messages': Overwrite([]), # clearing the coder messages. It is not done in its own state due to routing problems when the message history is cleared
         'tester_fix_request': tester_fix_request,
         'coder_round': 0,
-        'test_task_done': is_task_done,
-        'tester_round': state.tester_round+1
+        'task_done': test_passed, # the main task passed the test, going to the manager to pop next one
+        'tester_round': state.tester_round + 1,
+        'tester_route_decision': 'test_pass' if test_passed else 'report_to_coder',
     }

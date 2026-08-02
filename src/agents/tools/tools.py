@@ -1,15 +1,18 @@
 from __future__ import annotations
 import asyncio
+import datetime
 import logging
 from typing import Annotated, List, Union, Optional, Tuple, Literal
 
 from langchain.tools import InjectedState
 from langchain_core.tools import tool, StructuredTool
+from langgraph.types import Command
 from pydantic import Field
 from tavily import AsyncTavilyClient
 
 from src.agents.tools.file_ops import FileToolError, FileToolkit
 from src.agents.tools.tools_schemas import *
+from src.agents.utils import get_execution_waves
 from src.core.config import settings
 from src.core.logger import get_logger
 from src.rag.vectore_store import PaperRetriever
@@ -89,7 +92,7 @@ async def rag_search_tool(
 @tool
 async def web_search_tavily(
     query: str,
-    tool_config: Annotated[dict, InjectedState('tool_config')],
+    tool_config: Annotated[dict, InjectedState('tool_config')] = {},
     max_results: Annotated[int, "The maximum number of results to return. Don't go higher than 4. Keep the defualt of 2 to start with."] = 2,
 ) -> str:
     """
@@ -144,10 +147,11 @@ def submit_verdict() -> str:
     return "PASS"
 
 
+# ---- builders ----
 
-# ---- error handling wrapper ----
 def _safe(fn):
-    """Wrap a toolkit method so exceptions come back as a tool-result string
+    """Error handling wrapper.
+    Wrap a toolkit method so exceptions come back as a tool-result string
     (what the LLM sees and can react to) instead of crashing the graph node."""
 
     def wrapped(*args, **kwargs):
@@ -158,8 +162,6 @@ def _safe(fn):
 
     return wrapped
 
-
-# ---- builders ----
 def build_file_tools(toolkit: FileToolkit, tool_list: list = None) -> List[StructuredTool]:
     """Build read/write/edit/multi_edit/list/delete tools bound to one
     FileToolkit instance (i.e. one role, one root_dir)."""
@@ -252,7 +254,7 @@ def build_file_tools(toolkit: FileToolkit, tool_list: list = None) -> List[Struc
             func=_safe(toolkit.run_code),
             args_schema=RunCodeArgs,
         ),
-]
+    ]
 
     if tool_list is None:
         tool_list = [tool.name for tool in tools]
@@ -293,18 +295,170 @@ def add_sandbox_dependency(packages: list[str]) -> str:
 
     return f"Added {new_pkgs}, image rebuilt successfully."
 
-@tool
-def coder_task_done() -> str:
-    """
-    Call this tool when your task is done, and is ready to be delivered to the next agent.
-    """
-
-    return "TASK_DONE"
+# TODO: Update the tools' names. It may cause confusion with the actual routers used in the graph design
+# TODO: When you update the tool names, make sure you are updating the routing logic in graph ( routers )
 
 @tool
-def tester_task_done(route: Literal['test_pass', 'report_to_coder']) -> str:
+def coder_router(
+    route: Literal['coder_task_done', 'report_to_manager'],
+    coder_message_to_manager: Optional[str] = "",
+) -> dict:
     """
-    Call this tool when your task is done. Choose 'test_pass' if the tests passed, or 'report_to_coder' if the tests failed.
-    """
+    Call this tool when your current coding round is complete.
 
+    - 'task_done': your code is ready and should be delivered to the tester.
+    - 'report_to_manager': you have a question, found a design gap, or cannot
+      proceed without manager guidance. Fill `coder_message_to_manager` with a
+      clear, concise description of the issue or question.
+    """
+    return {
+        'route': route,
+        'coder_message_to_manager': coder_message_to_manager,
+    }
+
+@tool
+def tester_router(
+    test_pass: bool,
+    tester_message_to_coder: Optional[str] = "",
+) -> dict:
+    """
+    Call this tool when you have finished your testing round.
+
+    Args:
+        test_pass: Decision signal.
+            - True: all test cases passed. The task is complete.
+            - False: one or more tests failed. The coder must fix
+              the code before you re-test.
+        tester_message_to_coder: Required when test_pass=False.
+            Provide a clear, structured summary of what failed: which test,
+            what the expected vs. actual output was, and any relevant
+            tracebacks. Leave empty when test_pass=True.
+    """
+    return {
+        'test_pass': test_pass,
+        'tester_message_to_coder': tester_message_to_coder,
+    }
+
+@tool
+def manager_router(
+    route: Literal['tier1', 'tier2'],
+) -> str:
+    """
+    Route the coder's report to the appropriate manager tier.
+
+    Call this tool after reading the coder's query and deciding what level of
+    intervention is needed.
+
+    Args:
+        route: The tier to activate.
+            - 'tier1': The coder has a question or needs clarification that
+              can be answered directly (e.g., a paper detail, a design decision
+              that is already settled, a quick factual lookup). The manager
+              answers and returns control to the coder.
+            - 'tier2': The current task has a fundamental problem that requires
+              redesigning or restructuring tasks (e.g., a dependency is wrong,
+              the task spec is inconsistent, a new task must be created).
+              The manager enters full task-design mode.
+    """
+    # it should match with state_schemas/CodingCycleState manager_route_decision options
     return route
+
+
+@tool
+def manager_tier2_router(
+    route: Literal['new_task_design', 'fix_other_task_spec', 'done'],
+) -> str:
+    """
+    Control flow router for the Tier-2 (task design) loop.
+
+    Call this tool when you have decided what to do next inside the Tier-2
+    task-design phase.
+
+    Args:
+        route: The next step to take.
+            - 'new_task_design': You need to write one or more new task specs.
+              The manager will call write_task() in the next step. Use this
+              when a gap requires a brand-new task to be added to the queue.
+            - 'fix_other_task_spec': The newly created tasks expose conflicts
+              with existing future or past task specs that must be updated
+              before the new tasks are safe to run.
+            - 'done': All task design and spec fixes are complete. The manager
+              will update the DAG, rebuild the task queue, and dispatch the
+              next task to the coder.
+    """
+    return route
+
+@tool
+def write_task(
+    dag: Annotated[dict[str, list[str]], InjectedState('dag')],
+    task_name: str = Field(description="Task Name"),
+    task_spec: str = Field(description="The details of the task. Follow the same structure as the task you've read"),
+    dependencies: list[str] = Field(default_factory=list, description="List of task names this task depends on. Use an empty list if this task has no dependencies."),
+    # TODO: Maybe adding the task design part of system prompt from `PlannerB_DETAILED_TASK_WRITER_SYSTEM_PROMPT` here is needed.
+) -> Command:
+    """
+    Write a new task spec to disk and register it in the DAG.
+    The task file is saved under <coding_workspace_dir>/tasks/<task_name>.md.
+    The DAG is updated so downstream scheduling can account for the new task.
+    """
+    logger = logging.LoggerAdapter(base_logger, extra={"tool": "write_task", "task": task_name})
+
+    # ── 1. Write the task file ──────────────────────────────────────────────
+    tasks_dir: Path = settings.coding_cycle_config.coding_workspace_dir / "tasks"
+    tasks_dir.mkdir(parents=True, exist_ok=True)
+
+    task_file = tasks_dir / f"{task_name}.md"
+    task_file.write_text(f"# Task: {task_name}\n\n{task_spec}", encoding="utf-8")
+    logger.info("Task file written: %s", task_file)
+
+    # ── 2. Add the new task to the DAG ─────────────────────────────────────
+    updated_dag = {**dag, task_name: dependencies}
+    logger.info("DAG updated with new task '%s' (deps: %s)", task_name, dependencies)
+
+
+    # Validate the updated DAG is still acyclic / consistent
+    try:
+        get_execution_waves(updated_dag)
+    except ValueError as exc:
+        # Surface a clear error rather than silently corrupting the DAG
+        logger.warning(f"⚠️ DAG is cyclic. The task continues, but you'd better take a look at it if it persists in later stages.\nError: {exc}")
+
+    # ── 3. Persist updated DAG + record the new task name in state ──────────
+    return Command(update={
+        "dag": updated_dag,
+        "new_created_task_list": [task_name],
+    })
+
+
+@tool
+def log_project_update(
+    entry: str = Field(description=(
+        "The update/decision/convention to record. Format this as a structured Markdown block. "
+        "Include sections like:\n"
+        "- **Task**: Which task prompted this decision?\n"
+        "- **Why**: What was the gap, issue, or question?\n"
+        "- **Decision / Change**: What is the new convention or change?\n"
+        "- **Impact**: How does this affect other agents or future tasks?\n"
+        "Keep it clear and concise."
+    )),
+) -> str:
+    """
+    Append a new update, decision, or shared convention to the global changelog.
+    WARNING: Do not log every single answer or minor fix! ONLY log decisions 
+    that matter for the rest of the agents, tasks, or the overall project 
+    (e.g., shared conventions, global IO contracts, new architectural rules).
+    
+    This changelog is automatically injected into the Coder and Tester contexts.
+    """
+    logger = logging.LoggerAdapter(base_logger, extra={"tool": "log_project_update"})
+    
+    changelog_path: Path = settings.coding_cycle_config.coding_workspace_dir / "changelog.md"
+    
+    timestamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    formatted_entry = f"## Update ({timestamp})\n{entry}\n\n"
+    
+    with open(changelog_path, "a", encoding="utf-8") as f:
+        f.write(formatted_entry)
+        
+    logger.info("Changelog updated.")
+    return f"Successfully logged the update to {changelog_path.name}"
