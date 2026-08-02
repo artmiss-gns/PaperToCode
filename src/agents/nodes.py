@@ -25,7 +25,7 @@ from src.agents.prompts import (
     MANAGER_SYSTEM_PROMPT,
     CODER_SYSTEM_PROMPT,
     TESTER_SYSTEM_PROMPT,
-    MANAGER_ESCALATION_SUMMARY_SYSTEM_PROMPT,
+    CODER_ESCALATION_SUMMARY_SYSTEM_PROMPT,
 )
 from src.agents.schemas import (
     FilterOutput,
@@ -436,7 +436,7 @@ async def plannerB_base_design(state: PlannerBBaseDesignerState):
 async def plannerB_base_design_eval(state: PlannerBBaseDesignerState):
     '''Evaluates the base design.'''
     # TODO: Use a different model family for evaluation than the one used for designing
-    # CRITICAL: The model we use or the way we use does not catch all bugs. the current design has some bugs and the eval can't catch it
+    # ! The model we use or the way we use does not catch all bugs. the current design has some bugs and the eval can't catch it
     logger = logging.LoggerAdapter(base_logger, extra={"arxiv_id": state.paper_arxiv_id, "graph": "plannerB"})
     logger.info(f"🤖 Planner B - Evaluating base design - Round {state.eval_round_count} out of {settings.plannerB_config.max_eval_rounds}")
     logger.info(f"Tool call count: {state.tool_call_count}")
@@ -868,8 +868,6 @@ async def manager(state: CodingCycleState):
             'manager_route_decision': '',
             'manager_tier2_router_decision': '',
             'manager_dag_rebuild': False,
-            'coder_route_decision': '',
-            'tester_route_decision': '',
             'tester_fix_request': '',
             'coder_message_to_manager': '',
         }
@@ -1098,7 +1096,6 @@ async def manager(state: CodingCycleState):
         ]
 
         llm = get_openrouter_client(
-            # model="deepseek/deepseek-v4-flash",
             exclude_reasoning=False,
             reasoning_effort=settings.coding_cycle_config.manager_reasoning_effort,
         )
@@ -1153,19 +1150,20 @@ async def coder(state: CodingCycleState):
 
     # --- Constructing the messages
     system_message = CODER_SYSTEM_PROMPT + '\n'
+    system_message = f"Information on the run stat(updates in each run):\n"
     system_message += f"Coder Round {state.coder_round} out of {settings.coding_cycle_config.coder_round_limit}.\n"
     system_message += f"Coder-Tester Round {state.coder_tester_round} out of {settings.coding_cycle_config.coder_tester_round_limit}.\n"
-
-    if is_final_coder_round:
-        system_message += "This is your last round. Either call coder_router with route='coder_task_done' if you are satisfied, or route='report_to_manager' if you need help."
-    if is_final_coder_tester_round:
-        system_message += "This is the last coder-tester round."
 
     # Inject changelog if it exists
     changelog_path: Path = settings.coding_cycle_config.coding_workspace_dir / "changelog.md"
     if changelog_path.exists():
         system_message += f"\n\n--- GLOBAL PROJECT UPDATES & CONVENTIONS ---\n{changelog_path.read_text(encoding='utf-8')}\n---\n"
 
+    final_round_system_message = ""
+    if is_final_coder_round:
+        final_round_system_message += "This is your last round. Either call coder_router with route='coder_task_done' if you are satisfied, or route='report_to_manager' if you need help.\n"
+    if is_final_coder_tester_round:
+        final_round_system_message += "This is the last coder-tester round.\n"
 
     messages = [
         SystemMessage(content=system_message),
@@ -1190,17 +1188,23 @@ async def coder(state: CodingCycleState):
     # ! Or maybe summarizing it 
     # TODO: make the final_directive text better
 
+    if final_round_system_message:
+        messages.append(SystemMessage(content=final_round_system_message))
+
     # ----- setup the tools
     tools = CODER_TOOLS
     # NOTE: Do not define the tools here, define them in the registry.py file
 
-    llm = get_chatopenai_client(
-        # model="nvidia/nemotron-3-ultra-550b-a55b:free",
-        model="deepseek/deepseek-v4-flash",
+    llm = get_openrouter_client(
         exclude_reasoning=False,
         reasoning_effort=settings.coding_cycle_config.coder_reasoning_effort,
     )
-    llm = llm.bind_tools(tools)
+
+    if is_final_coder_round:
+        tools = [coder_router]
+        llm = llm.bind_tools(tools, strict=True, tool_choice="coder_router")
+    else:
+        llm = llm.bind_tools(tools, strict=True) # forcing the schema, because sometimes it hallucinated in the dev
 
     response: AIMessage = await llm.ainvoke(
         messages,
@@ -1230,7 +1234,7 @@ async def coder(state: CodingCycleState):
             reasoning_effort=settings.coding_cycle_config.coder_reasoning_effort,
         )
         summary_messages = [
-            SystemMessage(content=(MANAGER_ESCALATION_SUMMARY_SYSTEM_PROMPT)),
+            SystemMessage(content=(CODER_ESCALATION_SUMMARY_SYSTEM_PROMPT)),
             HumanMessage(content=f"Task: {state.current_task_name}\n\n{state.current_task_spec}"),
             *state.coder_messages,
             HumanMessage(content="Write the escalation report to the manager now."),
@@ -1253,13 +1257,11 @@ async def coder(state: CodingCycleState):
         'manager_messages': Overwrite([]),  # reset the manager messages (a fresh manager context each time)
         'tester_messages': Overwrite([]),   # clearing the tester messages
         'tester_round': 1,                  # reset tester round whenever coder runs
-        'coder_route_decision': coder_route,
         'coder_round': state.coder_round + 1,
         'coder_tester_round': state.coder_tester_round + 1 if (coder_route=='coder_task_done') else state.coder_tester_round,
         # manager reporting
         'coder_message_to_manager': coder_message_to_manager if (coder_route=='report_to_manager') else "",
         'manager_response_to_coder': "",   # clear the manager's previous answer once coder has seen it
-        'tester_route_decision': "",       # clear stale tester route
         'tester_fix_request': "" if coder_route else state.tester_fix_request, # only reset when routing out of the coder
     }
     
@@ -1276,19 +1278,20 @@ async def tester(state: CodingCycleState):
 
     # --- Constructing the messages (llm input)
     system_message = TESTER_SYSTEM_PROMPT + '\n'
+    system_message = f"Information on the run stat( updates in each run):\n"
     system_message += f"Test Round {state.tester_round} out of {settings.coding_cycle_config.tester_round_limit}.\n"
     system_message += f"Coder Tester Round {state.coder_tester_round} out of {settings.coding_cycle_config.coder_tester_round_limit}.\n"
-
-    if is_final_tester_round:
-        system_message += "This is your last round. You should give the final feedback. and call the tester_router tool"
-    if is_final_coder_tester_round:
-        system_message += "This is the last coder-tester round."
 
     # Inject changelog if it exists
     changelog_path: Path = settings.coding_cycle_config.coding_workspace_dir / "changelog.md"
     if changelog_path.exists():
         system_message += f"\n\n--- GLOBAL PROJECT UPDATES & CONVENTIONS ---\n{changelog_path.read_text(encoding='utf-8')}\n---\n"
 
+    final_round_system_message = ""
+    if is_final_tester_round:
+        final_round_system_message += "This is your last round. You should give the final feedback. and call the tester_router tool\n"
+    if is_final_coder_tester_round:
+        final_round_system_message += "This is the last coder-tester round.\n"
 
     messages = [
         SystemMessage(content=system_message),
@@ -1306,27 +1309,23 @@ async def tester(state: CodingCycleState):
             )
         )
 
+    if final_round_system_message:
+        messages.append(SystemMessage(content=final_round_system_message))
+
     # ----- setup the tools
     tools = TESTER_TOOLS
     # NOTE: Do not define the tools here, define them in the registry.py file
 
-    if is_final_tester_round:
-        tools = [tester_router]
-
     # ----- setup llm
-    llm = get_chatopenai_client(
-        # model="nvidia/nemotron-3-ultra-550b-a55b:free",
-        model="deepseek/deepseek-v4-flash",
+    llm = get_openrouter_client(
         exclude_reasoning=False,
         reasoning_effort=settings.coding_cycle_config.tester_reasoning_effort,
     )
-    # llm = get_openrouter_client(
-    #     # model="nvidia/nemotron-3-ultra-550b-a55b:free",
-    #     model="deepseek/deepseek-v4-flash",
-    #     exclude_reasoning=False,
-    #     reasoning_effort=settings.coding_cycle_config.tester_reasoning_effort,
-    # )
-    llm = llm.bind_tools(tools)
+    if is_final_tester_round:
+        tools = [tester_router]
+        llm = llm.bind_tools(tools, strict=True, tool_choice="tester_router")
+    else:
+        llm = llm.bind_tools(tools, strict=True)
 
     # ----- call llm
     response: AIMessage = await llm.ainvoke(
@@ -1359,5 +1358,4 @@ async def tester(state: CodingCycleState):
         'coder_round': 0,
         'task_done': test_passed, # the main task passed the test, going to the manager to pop next one
         'tester_round': state.tester_round + 1,
-        'tester_route_decision': 'test_pass' if test_passed else 'report_to_coder',
     }

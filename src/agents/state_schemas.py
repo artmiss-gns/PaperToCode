@@ -111,12 +111,6 @@ class CodingCycleState(BaseModel):
     pop_new_task: bool = True # to pop new task. Used in some special cases, like Tier 2 in manager
     task_done: bool = False # when a task written by coder works and test passes ( the main task running in the workflow)
 
-    # --- Coder State ---
-    coder_route_decision: Optional[Literal['coder_task_done', 'report_to_manager', ""]] = "" # it should match with tools/coder_router route options
-
-    # --- Tester State ---
-    tester_route_decision: Optional[Literal['test_pass', 'report_to_coder', ""]] = "" # it should match with tools/tester_router route options
-
     # --- Rounds / Limits ---
     coder_round: int = 1 # how many times coder can call tools, run, analyze... . It is added to prevent infinite-loops of run and fix
     tester_round: int = 1
