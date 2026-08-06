@@ -163,6 +163,8 @@ def _safe(fn):
 
     return wrapped
 
+
+# NOTE: Only the `description` defined here in `StructuredTool` is used for the tools, not the tools function docstring that is defined in file_ops.py
 def build_file_tools(toolkit: FileToolkit, tool_list: list = None) -> List[StructuredTool]:
     """Build read/write/edit/multi_edit/list/delete tools bound to one
     FileToolkit instance (i.e. one role, one root_dir)."""
@@ -173,7 +175,8 @@ def build_file_tools(toolkit: FileToolkit, tool_list: list = None) -> List[Struc
             description=(
                 "Read a file. Full read by default; pass offset/limit for a "
                 "windowed read around a known line range. Returns line-numbered "
-                "content. Required before edit_file on the same file."
+                "content. Required before edit_file on the same file. "
+                "For targeted lookups (specific function/symbol), consider grep first — it's cheaper and shows file size before you commit to a full read."
             ),
             func=_safe(toolkit.read_file),
             args_schema=ReadFileArgs,
@@ -209,9 +212,15 @@ def build_file_tools(toolkit: FileToolkit, tool_list: list = None) -> List[Struc
         ),
         StructuredTool.from_function(
             name="list_directory",
-            description="List files and subdirectories at a path.",
+            description="List files and subdirectories at a path, including hidden files and folders.",
             func=_safe(toolkit.list_directory),
             args_schema=ListDirectoryArgs,
+        ),
+        StructuredTool.from_function(
+            name="tree",
+            description="Show the tree architecture of the given path. Useful for understanding the layout of directories.",
+            func=_safe(toolkit.tree),
+            args_schema=TreeArgs,
         ),
         StructuredTool.from_function(
             name="delete_file",
@@ -226,7 +235,8 @@ def build_file_tools(toolkit: FileToolkit, tool_list: list = None) -> List[Struc
                 "'relative/path:line: matched line' for each hit, capped and "
                 "truncated if there are too many results. Use this to find "
                 "where a function/class/variable is defined or used — e.g. "
-                "in a dependency file — before reading it with read_file."
+                "in a dependency file — before reading it with read_file. "
+                "Prefer this over read_file when searching for a specific symbol, signature, or pattern rather than needing full file content. Returns file size (lines/chars) alongside matches to help you decide whether a full read is warranted."
             ),
             func=_safe(toolkit.grep),
             args_schema=GrepArgs,
@@ -248,10 +258,10 @@ def build_file_tools(toolkit: FileToolkit, tool_list: list = None) -> List[Struc
         StructuredTool.from_function(
             name="run_code",
             description=(
-                "Run a Python script or pytest suite in a disposable sandboxed container. "
-                "Use runner='python' to execute a script normally, or runner='pytest' to run tests. "
-                "CRITICAL: For runner='python', the path MUST be a specific python file (e.g., 'main.py'). DO NOT pass '.' to python. "
-                "CRITICAL: The `path` parameter MUST be a valid file or directory path. NEVER pass raw Python code, bash scripts, or heredocs (e.g., `<< EOF`) into the path. "
+                "Run an executable file (e.g., a Python script, a bash script, or a pytest suite) in a disposable sandboxed container. "
+                "Use runner='python' to execute a Python script, runner='bash' to execute a bash script, or runner='pytest' to run tests. "
+                "CRITICAL: This tool is strictly for running files. Do NOT use it to execute raw bash commands. "
+                "CRITICAL: The `path` parameter MUST be a valid path to a script or executable file (e.g., 'main.py' or 'script.sh'). DO NOT pass '.' (unless runner is pytest), a directory, or raw code. "
                 "For runner='pytest', the path can be a specific file or a directory (e.g., '.')."
             ),
             func=_safe(toolkit.run_code),
@@ -305,19 +315,34 @@ def add_sandbox_dependency(packages: list[str]) -> str:
 def coder_router(
     route: Literal['coder_task_done', 'report_to_manager'],
     coder_message_to_manager: Optional[str] = "",
+    coder_message_to_tester: Optional[str] = "",
 ) -> dict:
     """
-    Call this tool when your current coding round is complete.
+    Call this tool to exit your current coding round.
 
-    - 'task_done': your code is ready and should be delivered to the tester.
-    - 'report_to_manager': you have a question, found a design gap, or cannot
-      proceed without manager guidance. Fill `coder_message_to_manager` with a
-      clear, concise description of the issue or question.
+    Args:
+        route:
+            - 'coder_task_done': your implementation is complete and ready for the Tester.
+              Also use this when you believe the Tester's feedback is incorrect (test error,
+              not a code bug) — fill coder_message_to_tester to explain your position.
+            - 'report_to_manager': you are blocked by a spec-level or architectural problem
+              you cannot resolve alone (contradictory spec, missing dependency interface,
+              global design decision needed). Do NOT use for runtime errors or missing imports
+              you can fix yourself.
+        coder_message_to_manager: Required when route='report_to_manager'. Describe:
+            (1) what the spec says, (2) what the contradiction or gap is, (3) what decision
+            you need from the Manager. Be specific — vague reports produce vague answers.
+        coder_message_to_tester: Optional when route='coder_task_done' and you believe the
+            Tester's previous feedback was wrong. Explain: (1) which test you dispute,
+            (2) what the spec actually requires, (3) why your implementation is correct.
+            The Tester is required to re-examine the spec before re-testing.
     """
     return {
         'route': route,
         'coder_message_to_manager': coder_message_to_manager,
+        'coder_message_to_tester': coder_message_to_tester,
     }
+    # NOTE: these returns won't update the state, its just for documentation ( unless using Command)
 
 @tool
 def tester_router(
@@ -345,12 +370,24 @@ def tester_router(
 @tool
 def manager_router(
     route: Literal['tier1', 'tier2'],
-) -> str:
+    analysis_report: Optional[str] = Field(
+        default="",
+        description=(
+            "A structured summary of your investigation before routing. Include: "
+            "(1) the exact problem the coder reported, "
+            "(2) the root cause you identified, "
+            "(3) your proposed resolution. "
+            "This report is forwarded to the Tier 1 or Tier 2 phase so it starts with your context — "
+            "be dense and precise. Leave empty only if the problem is completely self-evident."
+        ),
+    ),
+) -> dict:
     """
-    Route the coder's report to the appropriate manager tier.
+    Route the coder's escalation to the appropriate manager tier.
 
-    Call this tool after reading the coder's query and deciding what level of
-    intervention is needed.
+    Call this tool AFTER you have investigated the coder's problem and written
+    an analysis report. The analysis_report is passed to the next phase, so
+    that phase does not need to repeat your investigation.
 
     Args:
         route: The tier to activate.
@@ -362,9 +399,10 @@ def manager_router(
               redesigning or restructuring tasks (e.g., a dependency is wrong,
               the task spec is inconsistent, a new task must be created).
               The manager enters full task-design mode.
+        analysis_report: Your synthesized findings from the routing phase.
     """
     # it should match with state_schemas/CodingCycleState manager_route_decision options
-    return route
+    return {"route": route, "analysis_report": analysis_report or ""}
 
 
 @tool

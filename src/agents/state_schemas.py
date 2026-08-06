@@ -100,12 +100,15 @@ class CodingCycleState(BaseModel):
 
     # --- Communication Channels ---
     coder_message_to_manager: str = ""
+    coder_message_to_tester: str = ""  # coder's rebuttal / note to tester; populated via coder_router(coder_message_to_tester=...)
     manager_response_to_coder: str = ""
     tester_fix_request: str = ""
 
     # --- Manager State ---
     manager_route_decision: Optional[Literal['tier1', 'tier2', ""]] = "" # it should match with tools/manager_router route options
     manager_tier2_router_decision: Optional[Literal['new_task_design', 'fix_other_task_spec', 'done', '']] = "" # it should match with tools/manager_tier2_router route options
+    manager_analysis_report: str = "" # stores the analysis report from the routing phase for Tier 1/2
+    manager_tier_initialized: bool = False # flag to indicate if Tier 1/2 has initialized its context
     new_created_task_list: Annotated[list[str], operator.add] = Field(default_factory=list)
     manager_dag_rebuild: bool = False # to rebuild the DAG in the Task Done phase of manager
     pop_new_task: bool = True # to pop new task. Used in some special cases, like Tier 2 in manager

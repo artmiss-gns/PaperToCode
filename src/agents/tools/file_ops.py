@@ -79,6 +79,8 @@ class FileToolkit:
 
     root_dir: str
     max_grep_results: int = 50
+    role: str = ""
+    denied_paths: set[str] = field(default_factory=set)
     _read_hashes: dict = field(default_factory=dict, init=False, repr=False)
 
     def __post_init__(self) -> None:
@@ -101,19 +103,31 @@ class FileToolkit:
 
     # -------------------- path safety --------------------
 
-    def _resolve(self, path: str) -> Path:
+    def _resolve(self, path: str, check_denied: bool = True) -> Path:
         """Resolve `path` relative to root_dir and verify it doesn't escape it."""
         try:
             candidate = (Path(self.root_dir) / path).resolve()
         except OSError as e:
             raise FileToolError(f"Invalid path format: {str(e)}")
         try:
-            candidate.relative_to(self.root_dir)
+            rel_candidate = candidate.relative_to(self.root_dir)
         except ValueError:
             raise PathEscapeError(
                 f"Path '{path}' resolves outside the allowed root "
                 f"'{self.root_dir}'. Refusing to access it."
             )
+            
+        if check_denied:
+            for denied in self.denied_paths:
+                try:
+                    rel_candidate.relative_to(denied)
+                    raise PermissionError(
+                        f"Access to '{path}' is denied for role '{self.role}'. "
+                        f"Path falls under restricted directory '{denied}'."
+                    )
+                except ValueError:
+                    pass
+                
         return candidate
 
     # -------------------- reset state --------------------
@@ -184,10 +198,64 @@ class FileToolkit:
         if not target.is_dir():
             raise FileToolError(f"'{path}' does not exist or is not a directory.")
         entries = sorted(target.iterdir(), key=lambda p: (p.is_file(), p.name))
-        lines = [
-            f"{'[dir] ' if e.is_dir() else '[file]'} {e.name}" for e in entries
-        ]
+        
+        lines = []
+        for e in entries:
+            if e.is_dir():
+                lines.append(f"[dir]  {e.name}")
+            else:
+                try:
+                    stat = e.stat()
+                    size_bytes = stat.st_size
+                    if size_bytes > 5 * 1024 * 1024:
+                        lines.append(f"[file] {e.name} (~{size_bytes} bytes, too large to count lines)")
+                    else:
+                        text = e.read_text(encoding="utf-8", errors="ignore")
+                        char_count = len(text)
+                        line_count = len(text.splitlines())
+                        lines.append(f"[file] {e.name} ({char_count} chars, {line_count} lines)")
+                except Exception:
+                    lines.append(f"[file] {e.name} (unreadable)")
+
         return "\n".join(lines) if lines else "(empty directory)"
+
+    def tree(self, path: str = ".", max_depth: int = 3) -> str:
+        """Show the tree architecture of the given path."""
+        logger = logging.LoggerAdapter(base_logger)
+        logger.info(f"🛠️ Tree tool. path: {path}")
+
+        target = self._resolve(path)
+        if not target.is_dir():
+            raise FileToolError(f"'{path}' does not exist or is not a directory.")
+
+        def _build_tree(dir_path: Path, current_depth: int, prefix: str = "") -> List[str]:
+            if current_depth > max_depth:
+                return [f"{prefix}└── ... (max depth {max_depth} reached)"]
+            
+            try:
+                entries = sorted(dir_path.iterdir(), key=lambda p: (p.is_file(), p.name))
+            except PermissionError:
+                return [f"{prefix}└── ... (permission denied)"]
+
+            lines = []
+            for i, entry in enumerate(entries):
+                is_last = (i == len(entries) - 1)
+                connector = "└── " if is_last else "├── "
+                
+                if entry.is_dir():
+                    lines.append(f"{prefix}{connector}{entry.name}/")
+                    extension = "    " if is_last else "│   "
+                    lines.extend(_build_tree(entry, current_depth + 1, prefix + extension))
+                else:
+                    lines.append(f"{prefix}{connector}{entry.name}")
+            
+            return lines
+
+        tree_lines = [f"{target.name}/"]
+        tree_lines.extend(_build_tree(target, 1))
+        
+        output = "\n".join(tree_lines)
+        return _trim(output)
 
     # -------------------- write --------------------
 
@@ -324,7 +392,7 @@ class FileToolkit:
         logger = logging.LoggerAdapter(base_logger)
         logger.info(f"🛠️ Grep tool. path: {path}")
 
-        base = self._resolve(path)
+        base = self._resolve(path, check_denied=False)
         if not base.exists():
             raise FileToolError(f"'{path}' does not exist.")
 
@@ -340,14 +408,19 @@ class FileToolkit:
                 text = f.read_text(encoding="utf-8", errors="ignore")
             except OSError:
                 continue
+            
+            char_count = len(text)
+            file_lines = text.splitlines()
+            line_count = len(file_lines)
+            
             rel = f.relative_to(self.root_dir)
-            for lineno, line in enumerate(text.splitlines(), start=1):
+            for lineno, line in enumerate(file_lines, start=1):
                 hit = bool(matcher.search(line)) if regex else (pattern in line)
                 if hit:
                     if len(results) >= self.max_grep_results:
                         truncated = True
                         break
-                    results.append(f"{rel}:{lineno}: {line.strip()}")
+                    results.append(f"{rel} ({char_count} chars, {line_count} lines):{lineno}: {line.strip()}")
             if truncated:
                 break
 
@@ -433,8 +506,10 @@ class FileToolkit:
 
     def run_code(self, path: str, runner: str = "python", trim_output: bool =True, timeout: int = 60) -> str:
             """
-            Run a Python file or pytest suite in a disposable Docker container.
-            Narrower trust boundary than bash: no shell, just `python {path}` or `pytest {path}`.
+            Run an executable file (e.g., a Python script, a bash script, or a pytest suite) in a disposable Docker container.
+            This tool is strictly for running files. Do NOT use it to execute raw bash commands.
+            For example, if runner='bash', path must be a script file (e.g., 'script.sh'), not a directory or a command string.
+            Narrower trust boundary than bash tool: no shell interpolation, just `<runner> <path>`.
             """
             logger = logging.LoggerAdapter(base_logger)
             logger.info(f"🛠️ Run code tool. path: {path}. runner: {runner}.")

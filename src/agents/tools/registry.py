@@ -12,16 +12,17 @@ across two toolkits that don't know about each other.
 """
 
 from src.agents.tools.file_ops import FileToolkit
-from src.agents.tools.tools import build_file_tools, manager_tier2_router
-from src.agents.tools.tools import add_sandbox_dependency
 from src.agents.tools.tools import (
-    coder_router,
     log_project_update,
-    manager_router,
     rag_search_tool,
-    tester_router,
     web_search_tavily,
-    write_task
+    write_task,
+    add_sandbox_dependency,
+    build_file_tools, 
+    tester_router,
+    coder_router,
+    manager_router,
+    manager_tier2_router,
 )
 from src.core.config import settings
 
@@ -30,7 +31,10 @@ _ROOT_DIR = settings.coding_cycle_config.coding_workspace_dir
 _FILE_TOOL_NAMES = [
     'read_file', 'write_file', 'edit_file', 'multi_edit',
     'list_directory', 'delete_file', 'grep', 'run_code',
+    'tree',
 ]
+
+# TODO: rag_search_tool is not needed for any of these, it can be removed, and added when the Validator node added in next versions.
 
 # ! Make sure the tool list here matches the tools that are defined in the build_file_tools. 
 # ---- Manager toolkit
@@ -43,11 +47,11 @@ MANAGER_TOOLS = MANAGER_FILE_TOOLS.copy() + [
 ]
 
 # ---- Coder FileKit toolkit
-coder_file_toolkit = FileToolkit(root_dir=_ROOT_DIR, max_grep_results=10)
+coder_file_toolkit = FileToolkit(root_dir=_ROOT_DIR, max_grep_results=10, role="coder", denied_paths={"tasks/"})
 _coder_file_tools = build_file_tools(toolkit=coder_file_toolkit, tool_list=_FILE_TOOL_NAMES)
-CODER_TOOLS = [*_coder_file_tools, add_sandbox_dependency, coder_router]
+CODER_TOOLS = [*_coder_file_tools, add_sandbox_dependency, coder_router, web_search_tavily]
 
 # ---- Tester FileKit toolkit
-tester_file_toolkit = FileToolkit(root_dir=_ROOT_DIR, max_grep_results=10)
+tester_file_toolkit = FileToolkit(root_dir=_ROOT_DIR, max_grep_results=10, role="tester", denied_paths={"tasks/"})
 _tester_file_tools = build_file_tools(toolkit=tester_file_toolkit, tool_list=_FILE_TOOL_NAMES)
-TESTER_TOOLS = [*_tester_file_tools, add_sandbox_dependency, tester_router]
+TESTER_TOOLS = [*_tester_file_tools, add_sandbox_dependency, tester_router, web_search_tavily]

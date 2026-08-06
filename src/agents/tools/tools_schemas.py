@@ -35,6 +35,11 @@ class ListDirectoryArgs(BaseModel):
     path: str = Field(".", description="Directory path, relative to the workspace root.")
 
 
+class TreeArgs(BaseModel):
+    path: str = Field(".", description="Directory path, relative to the workspace root.")
+    max_depth: int = Field(3, description="Maximum depth of the directory tree to display.", le=5)
+
+
 class DeleteFileArgs(BaseModel):
     path: str = Field(..., description="File path, relative to the workspace root.")
 
@@ -57,7 +62,7 @@ class BashArgs(BaseModel):
 class RunCodeArgs(BaseModel):
     path: str = Field(
         ..., 
-        description="Path to the file or directory to run. Use '.' for the current directory."
+        description="Path to the executable file to run (e.g., 'script.py' or 'script.sh'). Do NOT pass raw commands. Use '.' ONLY if runner='pytest'."
     )
     runner: str = Field(
         default="python", 

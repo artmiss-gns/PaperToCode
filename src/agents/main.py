@@ -590,12 +590,9 @@ def manager_router(state: CodingCycleState, messages_key: str = 'manager_message
     if state.all_tasks_done:
         return '__end__'
 
-    if state.pop_new_task:
+    if state.pop_new_task or state.manager_route_decision == 'tier2' or state.manager_route_decision == 'tier1':
         return 'manager'
         
-    if state.manager_route_decision == 'tier2' and state.manager_tier2_router_decision == 'done':
-        return 'manager'
-
     return 'coder'
 
 async def coding_cycle(paper_arxiv_id: str):
@@ -630,6 +627,7 @@ async def coding_cycle(paper_arxiv_id: str):
             'manager': 'manager',
             'tester': 'tester',
             'coder_tools': 'coder_tools',
+            'coder': 'coder',
         }
     )
     graph_builder.add_edge('coder_tools', 'coder')
@@ -641,6 +639,7 @@ async def coding_cycle(paper_arxiv_id: str):
             'manager': 'manager',
             'coder': 'coder',
             'tester_tools': 'tester_tools',
+            'tester': 'tester',
         }
     )
     graph_builder.add_edge('tester_tools', 'tester')
@@ -661,11 +660,10 @@ async def coding_cycle(paper_arxiv_id: str):
 
     # state = CodingCycleState(
     #     paper_arxiv_id=paper_arxiv_id,
-    #     current_task_name='task_detail',
-    #     current_task_spec=task_detail,
-    #     coder_task_done=False,
-    #     test_task_done=False,
-    #     pop_new_task=True # to pop the first task
+    #     current_task_name='task_detail', # is needed ?
+    #     current_task_spec=task_detail, # # is needed ?
+    #     coder_task_done=False, # is needed ?
+    #     test_task_done=False, # is needed ?
     # )
 
     # response = await graph.ainvoke(
