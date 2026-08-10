@@ -22,23 +22,33 @@ def _setup_root_logger():
     level = os.getenv("LOG_LEVEL", "INFO").upper()
     root_logger.setLevel(getattr(logging, level, logging.INFO))
 
-    # 4. Create standard formatter
-    formatter = logging.Formatter(
+    # 4. Formatters
+    file_formatter = logging.Formatter(
         fmt="[%(asctime)s] [%(levelname)-8s] [%(name)s] %(message)s",
         datefmt="%Y-%m-%d %H:%M:%S" 
     )
+    
+    rich_formatter = logging.Formatter(
+        fmt="[dim]%(name)s[/] | %(message)s",
+        datefmt="[%X]"
+    )
 
-    # 5. Console Handler
-    console_handler = logging.StreamHandler()
-    console_handler.setFormatter(formatter)
+    # 5. Console Handler using Rich
+    from rich.logging import RichHandler
+    console_handler = RichHandler(rich_tracebacks=True, show_path=False, markup=True, omit_repeated_times=False)
+    console_handler.setFormatter(rich_formatter)
     root_logger.addHandler(console_handler)
+    
+    # Mute chatty HTTP logs
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("httpcore").setLevel(logging.WARNING)
 
     # 6. File Handler
     log_file = os.getenv("LOG_FILE")
     if log_file:
         Path(log_file).parent.mkdir(parents=True, exist_ok=True)
         file_handler = logging.FileHandler(log_file)
-        file_handler.setFormatter(formatter)
+        file_handler.setFormatter(file_formatter)
         root_logger.addHandler(file_handler)
 
     _LOGGING_CONFIGURED = True

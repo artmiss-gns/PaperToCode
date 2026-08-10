@@ -27,3 +27,5 @@ ADR.md
 .workspace_sandbox/
 workspace_sandbox/
 test.ipynb
+
+scripts/

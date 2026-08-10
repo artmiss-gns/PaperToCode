@@ -70,15 +70,20 @@ class CodingCycleConfig(BaseModel):
     sandbox_build_dir: Path = PROJECT_ROOT # repo root, where sandbox.Dockerfile lives
     sandbox_image: str = "paper2code-sandbox:latest"
     max_output_chars: int = 4000
-    coder_round_limit: int = 20
-    tester_round_limit: int = 12
     coder_tester_round_limit: int = 5
 
     coder_reasoning_effort: str = 'high'
     manager_reasoning_effort: str = 'max' 
     tester_reasoning_effort: str = 'high' 
     max_coding_rounds: int = 4
-    
+
+    # --- Round Limits
+    coder_round_limit: int = 18
+    tester_round_limit: int = 8
+    manager_core_round_limit: int = 7
+    manager_tier1_round_limit: int = 4
+    manager_tier2_design_round_limit: int = 5
+    manager_tier2_fix_round_limit: int = 4
 
 class AppSettings(BaseSettings):
     """

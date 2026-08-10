@@ -795,9 +795,13 @@ async def plannerB_task_eval_fixer(state: PlannerBTaskEvalState):
 
 async def manager(state: CodingCycleState):
     logger = logging.LoggerAdapter(base_logger, extra={"arxiv_id": state.paper_arxiv_id, "graph": "CodingCycle"})
-    logger.info(f"🤖 Manager Agent")
+    logger.info(f"[bold magenta]🤖 Manager Agent[/]")
     # logger.info(f"round {state.coder_round} out of {settings.coding_cycle_config.coder_round_limit}.")
     # logger.info(f"coder-tester round {state.coder_tester_round} out of {settings.coding_cycle_config.coder_tester_round_limit}.")
+
+    # TODO: manager_messages accumulates raw tool outputs across rounds within a phase. 
+    # Consider a findings-log/compaction approach (summarize old tool results instead of 
+    # carrying full raw output forward) to reduce token growth and re-read confusion.
 
     if state.pop_new_task:
         # this special field is set to True in only special cases.
@@ -836,7 +840,7 @@ async def manager(state: CodingCycleState):
         }
 
     elif state.task_done:
-        logger.info(f"✅ Manager - Task done: {state.current_task_name}. Committing and popping next task.")
+        logger.info(f"[bold black on bright_green] ✅ Manager - Task done: {state.current_task_name}. Committing and popping next task. [/]")
         # git commit
         if state.current_task_name:
             git_commit_task(state.current_task_name)
@@ -878,6 +882,12 @@ async def manager(state: CodingCycleState):
     # NOTE: TIER1 can be a waste of recourses a bit, since the manager routing phase has already (probably) found the answer.
     elif state.manager_route_decision == 'tier1':
         logger.info("🔵 Manager - Tier 1: Answering coder's query.")
+        logger.info(f"round {state.manager_tier1_round} out of {settings.coding_cycle_config.manager_tier1_round_limit}.")
+
+        is_final_tier1_round = state.manager_tier1_round >= settings.coding_cycle_config.manager_tier1_round_limit
+        # TODO: Add Human-in-the-Loop(Or another AI decide) interrupt here when round limit is exhausted without 
+        # a satisfactory decision. Should allow the user to grant additional investigation 
+        # rounds (extend limit) rather than forcing a possibly-premature decision. 
 
         # checking if this is the first run, coming from Routing Decision
         if state.manager_tier_initialized:
@@ -887,8 +897,33 @@ async def manager(state: CodingCycleState):
                 'manager_messages': Overwrite([])
             }
 
+        rounds_remaining = settings.coding_cycle_config.manager_tier1_round_limit - state.manager_tier1_round
+        system_message = MANAGER_SYSTEM_PROMPT + "\n"
+        system_message += (
+            f"<run_stats>\n"
+            f"Manager tier-1 round: {state.manager_tier1_round}/{settings.coding_cycle_config.manager_tier1_round_limit}"
+            f" ({rounds_remaining} remaining)\n"
+            f"</run_stats>\n"
+        )
+
+        changelog_path: Path = settings.coding_cycle_config.coding_workspace_dir / "changelog.md"
+        if changelog_path.exists():
+            system_message += (
+                f"\n<changelog>\n"
+                f"{changelog_path.read_text(encoding='utf-8').strip()}\n"
+                f"</changelog>\n"
+            )
+
+        final_directives = ""
+        if is_final_tier1_round:
+            final_directives += (
+                "This is your LAST round.\n"
+                "You must reason through your final answer based on the information you have gathered so far"
+                " and provide your final answer to the coder without calling any more tools."
+            )
+
         messages = [
-            SystemMessage(content=MANAGER_SYSTEM_PROMPT),
+            SystemMessage(content=system_message),
             HumanMessage(
                 f"Mode: TIER 1 — Answer the Coder's Question\n\n"
                 f"Active task: {state.current_task_name}\n"
@@ -898,6 +933,10 @@ async def manager(state: CodingCycleState):
             ),
             *state.manager_messages,
         ]
+
+        if final_directives:
+            messages.append(SystemMessage(content=f"System Directive:\n{final_directives}"))
+
         llm = get_openrouter_client(
             exclude_reasoning=False,
             reasoning_effort=settings.coding_cycle_config.manager_reasoning_effort,
@@ -906,7 +945,12 @@ async def manager(state: CodingCycleState):
         tools.extend(
             [add_sandbox_dependency, rag_search_tool, web_search_tavily, log_project_update]
         )
-        llm = llm.bind_tools(tools)
+
+        if is_final_tier1_round:
+            # Do not bind tools to force text response
+            pass
+        else:
+            llm = llm.bind_tools(tools)
 
         # answer of the question
         response = await llm.ainvoke(
@@ -917,6 +961,8 @@ async def manager(state: CodingCycleState):
             },
         )
         
+        has_tools = hasattr(response, 'tool_calls') and bool(response.tool_calls) # to check if a tool is called
+        
         # just answer to the coder
         return {
             'manager_response_to_coder': response.content,
@@ -925,12 +971,20 @@ async def manager(state: CodingCycleState):
             "tester_messages": Overwrite([]),
             "task_done": False,
             "tester_fix_request": "",
+            'manager_route_decision': '' if not has_tools else state.manager_route_decision, # no tool calls = means answer found and end of tier 1 => clear the route decision
+            'manager_tier1_round': 1 if not has_tools else state.manager_tier1_round + 1, # resetting to 1 ( default value )
             # rounds are NOT reset here: manager is just answering, coder/tester continue their current rounds
         }
 
     # ------- TIER 2 -> Task Design
     elif state.manager_route_decision == 'tier2' and state.manager_tier2_router_decision == 'new_task_design':
         logger.info("🟠 Manager - Tier 2: Task Design phase.")
+        logger.info(f"round {state.manager_tier2_design_round} out of {settings.coding_cycle_config.manager_tier2_design_round_limit}.")
+
+        is_final_tier2_design_round = state.manager_tier2_design_round >= settings.coding_cycle_config.manager_tier2_design_round_limit
+        # TODO: Add Human-in-the-Loop(Or another AI decide) interrupt here when round limit is exhausted without 
+        # a satisfactory decision. Should allow the user to grant additional investigation 
+        # rounds (extend limit) rather than forcing a possibly-premature decision.
 
         # checking if this is the first run, coming from Routing Decision
         if state.manager_tier_initialized:
@@ -940,26 +994,63 @@ async def manager(state: CodingCycleState):
                 'manager_messages': Overwrite([])
             }
 
+        rounds_remaining = settings.coding_cycle_config.manager_tier2_design_round_limit - state.manager_tier2_design_round
+        system_message = MANAGER_SYSTEM_PROMPT + "\n"
+        system_message += (
+            f"<run_stats>\n"
+            f"Manager tier-2 task-design round: {state.manager_tier2_design_round}/{settings.coding_cycle_config.manager_tier2_design_round_limit}"
+            f" ({rounds_remaining} remaining)\n"
+            f"</run_stats>\n"
+        )
+
+        changelog_path: Path = settings.coding_cycle_config.coding_workspace_dir / "changelog.md"
+        if changelog_path.exists():
+            system_message += (
+                f"\n<changelog>\n"
+                f"{changelog_path.read_text(encoding='utf-8').strip()}\n"
+                f"</changelog>\n"
+            )
+
+        final_directives = ""
+        if is_final_tier2_design_round:
+            final_directives += (
+                "This is your LAST round.\n"
+                "You must reason through your final answer based on the information you have gathered so far "
+                "and call the manager_tier2_router tool.\n"
+                "Note: If you need more tasks to design, you can choose manager_tier2_router with route='new_task_design' again "
+                "and finish your work. But ONLY If it's needed for that purpose"
+            )
+
         messages = [
-        SystemMessage(content=MANAGER_SYSTEM_PROMPT),
-        HumanMessage(
-            f"Mode: TIER 2 — Task Redesign (New Task Design sub-phase)\n\n"
-            f"Dropped task: {state.current_task_name}\n"
-            f"Dropped task spec:\n{state.current_task_spec}\n\n"
-            f"Current DAG (for dependency reference):\n{state.dag}\n\n"
-            f"Routing analysis (from prior investigation):\n{state.manager_analysis_report}"
-        ),
-        *state.manager_messages,
+            SystemMessage(content=system_message),
+            HumanMessage(
+                f"Mode: TIER 2 — Task Redesign (New Task Design sub-phase)\n\n"
+                f"Dropped task: {state.current_task_name}\n"
+                f"Dropped task spec:\n{state.current_task_spec}\n\n"
+                f"Current DAG (for dependency reference):\n{state.dag}\n\n"
+                f"Routing analysis (from prior investigation):\n{state.manager_analysis_report}\n\n"
+                f"Tasks already created so far this session: {state.new_created_task_list}\n\n"
+            ),
+            *state.manager_messages,
         ]
+
+        if final_directives:
+            messages.append(SystemMessage(content=f"System Directive:\n{final_directives}"))
+
         llm = get_openrouter_client(
             exclude_reasoning=False,
             reasoning_effort=settings.coding_cycle_config.manager_reasoning_effort,
         )
         tools = MANAGER_FILE_TOOLS.copy()
         tools.extend(
-            [rag_search_tool, web_search_tavily, add_sandbox_dependency, write_task, manager_tier2_router]
+            [add_sandbox_dependency, write_task, manager_tier2_router]
         )
-        llm = llm.bind_tools(tools, strict=False)
+
+        if is_final_tier2_design_round:
+            tools = [manager_tier2_router]
+            llm = llm.bind_tools(tools, strict=True, tool_choice="manager_tier2_router")
+        else:
+            llm = llm.bind_tools(tools, strict=False)
 
         response = await llm.ainvoke(
             messages,
@@ -971,41 +1062,94 @@ async def manager(state: CodingCycleState):
 
         # check for manager_tier2_router tool call
         manager_tier2_router_decision = state.manager_tier2_router_decision
+        is_router_called = False
         if (response.tool_calls):
             for tc in response.tool_calls:
                 if tc["name"] == "manager_tier2_router":
                     manager_tier2_router_decision = tc["args"]["route"]
-
+                    is_router_called = True
                     if len(response.tool_calls) > 1:
                         logger.warning('⚠️ The agent calls more than one tool, but we are only considering the manager_router. THIS IS A BUG')
                     break
             # NOTE: The llm can choose the route=done, which shouldn't logically happen.
-            # TODO: Add a guardrail: if the LLM never calls manager_tier2_router, the loop won't terminate.
+
+        # TODO+: Add a guardrail: if the LLM never calls manager_tier2_router, the loop won't terminate.
+        #  No safe deterministic fallback yet for when the forced final-round 
+        # tool call is missing/malformed. Currently trusting model output as-is. 
+        # Needs proper fallback logic before production use (e.g. default route + escalation).
 
         return {
             'manager_messages': [response],
             'manager_tier2_router_decision': manager_tier2_router_decision,
+            'manager_tier2_design_round': 1 if is_router_called else state.manager_tier2_design_round + 1
         }
 
     # ------- TIER 2 -> Fix Future/Past tasks
-    # TODO: Context Engineering needed here
     elif state.manager_route_decision == 'tier2' and state.manager_tier2_router_decision == 'fix_other_task_spec':
         logger.info("🟠 Manager - Tier 2: Fixing future/past task specs.")
+        logger.info(f"round {state.manager_tier2_fix_round} out of {settings.coding_cycle_config.manager_tier2_fix_round_limit}.")
+
+        is_final_tier2_fix_round = state.manager_tier2_fix_round >= settings.coding_cycle_config.manager_tier2_fix_round_limit
+        # TODO: Add Human-in-the-Loop(Or another AI decide) interrupt here when round limit is exhausted without 
+        # a satisfactory decision. Should allow the user to grant additional investigation 
+        # rounds (extend limit) rather than forcing a possibly-premature decision. 
+
+        rounds_remaining = settings.coding_cycle_config.manager_tier2_fix_round_limit - state.manager_tier2_fix_round
+        system_message = MANAGER_SYSTEM_PROMPT + "\n"
+        system_message += (
+            f"<run_stats>\n"
+            f"Manager tier-2 fix round: {state.manager_tier2_fix_round}/{settings.coding_cycle_config.manager_tier2_fix_round_limit}"
+            f" ({rounds_remaining} remaining)\n"
+            f"</run_stats>\n"
+        )
+
+        changelog_path: Path = settings.coding_cycle_config.coding_workspace_dir / "changelog.md"
+        if changelog_path.exists():
+            system_message += (
+                f"\n<changelog>\n"
+                f"{changelog_path.read_text(encoding='utf-8').strip()}\n"
+                f"</changelog>\n"
+            )
+
+        final_directives = ""
+        if is_final_tier2_fix_round:
+            final_directives += (
+                "This is your LAST round.\n"
+                "You must reason through your final answer based on the information you have gathered so far "
+                "and call the manager_tier2_router tool with route=done.\n"
+                "Note: If you need to fix more tasks, you can choose manager_tier2_router with route='fix_other_task_spec' again "
+                "and finish your work. But ONLY If it's needed for that purpose"
+            )
+
         messages = [
-            SystemMessage(content=MANAGER_SYSTEM_PROMPT),
+            SystemMessage(content=system_message),
             *state.manager_messages,
-            HumanMessage(f"The new tasks that are created:\n{state.new_created_task_list}"),
-            HumanMessage(f"DAG for your reference:\n{state.dag}"),
+            HumanMessage(
+                f"Mode: TIER 2 — Fix Future/Past tasks phase (New Task Design sub-phase)\n\n"
+                f"Dropped task: {state.current_task_name}\n\n"
+                f"Current DAG (for dependency reference):\n{state.dag}\n\n"
+                f"Routing analysis (from prior investigation):\n{state.manager_analysis_report}\n\n"
+                f"The new tasks that are created:\n{state.new_created_task_list}\n\n"
+            ),
         ]
+
+        if final_directives:
+            messages.append(SystemMessage(content=f"System Directive:\n{final_directives}"))
+
         llm = get_openrouter_client(
             exclude_reasoning=False,
             reasoning_effort=settings.coding_cycle_config.manager_reasoning_effort,
         )
         tools = MANAGER_FILE_TOOLS.copy()
         tools.extend(
-            [rag_search_tool, web_search_tavily, add_sandbox_dependency, manager_tier2_router, log_project_update]
+            [add_sandbox_dependency, manager_tier2_router, log_project_update]
         )
-        llm = llm.bind_tools(tools, strict=False)
+        
+        if is_final_tier2_fix_round:
+            tools = [manager_tier2_router]
+            llm = llm.bind_tools(tools, strict=True, tool_choice="manager_tier2_router")
+        else:
+            llm = llm.bind_tools(tools, strict=False)
 
         response = await llm.ainvoke(
             messages,
@@ -1017,20 +1161,26 @@ async def manager(state: CodingCycleState):
 
         # check for manager_tier2_router tool call
         manager_tier2_router_decision = state.manager_tier2_router_decision
+        is_router_called = False
         if (response.tool_calls):
             for tc in response.tool_calls:
                 if tc["name"] == "manager_tier2_router":
                     manager_tier2_router_decision = tc["args"]["route"]
-
+                    is_router_called = True
                     if len(response.tool_calls) > 1:
                         logger.warning('⚠️ The agent calls more than one tool, but we are only considering the manager_router. THIS IS A BUG')
                     break
-            # NOTE: The llm can choose the route=done, which shouldn't logically happen.
+
+        # TODO+: Add a guardrail: if the LLM never calls manager_tier2_router, the loop won't terminate.
+        #  No safe deterministic fallback yet for when the forced final-round 
+        # tool call is missing/malformed. Currently trusting model output as-is. 
+        # Needs proper fallback logic before production use (e.g. default route + escalation).
 
         return {
             'manager_messages': [response],
             'manager_tier2_router_decision': manager_tier2_router_decision,
             'manager_dag_rebuild': True, # to rebuild the DAG in the next step
+            'manager_tier2_fix_round': 1 if is_router_called else state.manager_tier2_fix_round + 1
         }
 
     # ------- TIER 2 -> Task Done
@@ -1114,20 +1264,61 @@ async def manager(state: CodingCycleState):
             }
         # TODO: There should also be a limit on coder-manager calls for one task. (when its stuck)
 
-    # ------------ Routing decision -> Tier 1 or Tier 2 ------------
+    # ------------ Manager Core (+Routing decision) ------------
     else:
-        logger.info(f"🔀 Manager - Routing decision phase. Coder query: {(state.coder_message_to_manager or "")[:100]!r}...")
+        logger.info(f"🔀 Manager Core Phase. Coder query: {(state.coder_message_to_manager or "")[:150]!r}...")
+        logger.info(f"round {state.manager_core_round} out of {settings.coding_cycle_config.manager_core_round_limit}.")
+
+        is_final_manager_core_round = state.manager_core_round >= settings.coding_cycle_config.manager_core_round_limit
+        # TODO: Add Human-in-the-Loop(Or another AI decide) interrupt here when round limit is exhausted without 
+        # a satisfactory decision. Should allow the user to grant additional investigation 
+        # rounds (extend limit) rather than forcing a possibly-premature decision. 
+
+        # --- Constructing the messages
+        rounds_remaining = settings.coding_cycle_config.manager_core_round_limit - state.manager_core_round
+        system_message = MANAGER_SYSTEM_PROMPT + "\n"
+        system_message += (
+            f"<run_stats>\n"
+            f"Manager core round: {state.manager_core_round}/{settings.coding_cycle_config.manager_core_round_limit}"
+            f" ({rounds_remaining} remaining)\n"
+            f"</run_stats>\n"
+        )
+
+        # Inject changelog — overrides task spec on any conflict
+        changelog_path: Path = settings.coding_cycle_config.coding_workspace_dir / "changelog.md"
+        if changelog_path.exists():
+            system_message += (
+                f"\n<changelog>\n"
+                f"{changelog_path.read_text(encoding='utf-8').strip()}\n"
+                f"</changelog>\n"
+            )
+
+        # Final-round directives — injected last so they are the freshest context
+        # ? Changing it to one round BEFORE the final_round, so it has one chance to call a tool or sth
+        final_directives = ""
+        if is_final_manager_core_round:
+            final_directives += (
+                "This is your LAST round.\n"
+                "You must reason through your final answer based on the information you have gathered so far"
+                " and call the manager_router tool"
+            )
+
         messages = [
-            SystemMessage(content=MANAGER_SYSTEM_PROMPT),
+            SystemMessage(content=system_message),
             HumanMessage(
-                f"Mode: ROUTING DECISION\n\n"
-                f"Active task: {state.current_task_name}\n\n"
+                f"\nMode: MANAGER CORE\n\n"
+                f"Active task name:\n{state.current_task_name}\n\n"
+                f"Active task spec:\n{state.current_task_spec}\n\n"
                 f"Coder's escalation report:\n{state.coder_message_to_manager}\n\n"
                 f"DAG for your reference to find relevant tasks:\n{state.dag}\n\n"
             ),
             *state.manager_messages,
         ]
-            
+
+        if final_directives:
+            # ! Is it okay to append a SystemMessage at the end of the messages?
+            messages.append(SystemMessage(content=f"System Directive:\n{final_directives}"))
+
         llm = get_openrouter_client(
             exclude_reasoning=False,
             reasoning_effort=settings.coding_cycle_config.manager_reasoning_effort,
@@ -1136,12 +1327,17 @@ async def manager(state: CodingCycleState):
         tools.extend(
             [rag_search_tool, web_search_tavily, add_sandbox_dependency, manager_router, log_project_update]
         )
-        llm = llm.bind_tools(tools, strict=True)
+
+        if is_final_manager_core_round:
+            tools = [manager_router]
+            llm = llm.bind_tools(tools, strict=True, tool_choice="manager_router")
+        else:
+            llm = llm.bind_tools(tools, strict=True) # forcing the schema, because sometimes it hallucinated in the dev
 
         response = await llm.ainvoke(
             messages,
             config={
-                "tags": ["coding-cycle", "manager / Routing decision"],
+                "tags": ["coding-cycle", "manager / Manager Core"],
                 "metadata": {"arxiv_id": state.paper_arxiv_id, "task_name": state.current_task_name},
             },
         )
@@ -1149,11 +1345,13 @@ async def manager(state: CodingCycleState):
         # check for manager_router tool call — now returns a dict with route + analysis_report
         manager_route_decision = state.manager_route_decision
         analysis_report = ""
+        is_router_called = False
         if (response.tool_calls):
             for tc in response.tool_calls:
                 if tc["name"] == "manager_router":
                     manager_route_decision = tc["args"]["route"]
                     analysis_report = tc["args"].get("analysis_report", "")
+                    is_router_called = True
 
                     if manager_route_decision == 'tier2':
                         # drop the changes from the last task, new task is going to be designed
@@ -1163,23 +1361,29 @@ async def manager(state: CodingCycleState):
                     if len(response.tool_calls) > 1:
                         logger.warning('⚠️ The agent calls more than one tool, but we are only considering the manager_router. THIS IS A BUG')
                     break
+
+        # TODO+: Add a guardrail: if the LLM never calls manager_router, the loop won't terminate.
+        #  No safe deterministic fallback yet for when the forced final-round 
+        # tool call is missing/malformed. Currently trusting model output as-is. 
+        # Needs proper fallback logic before production use (e.g. default route + escalation).
         
         # Save the analysis report to state so Tier 1/2 can inject it into their first prompt,
         # and Overwrite manager_messages to just the LLM response so ToolNode can process the tool call.
         return {
-            "manager_messages": Overwrite([response]) if bool(analysis_report) else [response], # Overwrite the messages if routing decision is made
+            "manager_messages": Overwrite([response]) if is_router_called else [response], # Overwrite the messages if routing decision is made
             "manager_analysis_report": analysis_report,
             'manager_route_decision': manager_route_decision,
             'manager_tier_initialized': bool(analysis_report), # when analysis report is written ( routes to tier1/2 after it)
             'manager_tier2_router_decision': 'new_task_design' if manager_route_decision == 'tier2' else '',
             "task_done": False,
+            'manager_core_round': 1 if is_router_called else state.manager_core_round+1 # resetting to 1 if exiting this phase ( 1 is the default value)
         }
         # after this, it will route to the manager first condition, popping the new task
 
 
 async def coder(state: CodingCycleState):
     logger = logging.LoggerAdapter(base_logger, extra={"arxiv_id": state.paper_arxiv_id, "graph": "CodingCycle"})
-    logger.info(f"🤖 Coder Agent - Task: {state.current_task_name}({state.current_task_name}.md)")
+    logger.info(f"[bold cyan]🤖 Coder Agent - Task: {state.current_task_name}({state.current_task_name}.md)[/]")
     logger.info(f"round {state.coder_round} out of {settings.coding_cycle_config.coder_round_limit}.")
     logger.info(f"coder-tester round {state.coder_tester_round} out of {settings.coding_cycle_config.coder_tester_round_limit}.")
     
@@ -1345,7 +1549,7 @@ async def coder(state: CodingCycleState):
 
 async def tester(state: CodingCycleState):
     logger = logging.LoggerAdapter(base_logger, extra={"arxiv_id": state.paper_arxiv_id, "graph": "CodingCycle"})
-    logger.info(f"🤖 Tester Agent - Task: {state.current_task_name}({state.current_task_name}.md)")
+    logger.info(f"[bold yellow]🤖 Tester Agent - Task: {state.current_task_name}({state.current_task_name}.md)[/]")
     logger.info(f"Tester round {state.tester_round}/{settings.coding_cycle_config.tester_round_limit}.")
     logger.info(f"Coder-Tester cycle {state.coder_tester_round}/{settings.coding_cycle_config.coder_tester_round_limit}.")
 
@@ -1395,22 +1599,7 @@ async def tester(state: CodingCycleState):
     messages = [
         SystemMessage(content=system_message),
         HumanMessage(content=f"## Current Task: {state.current_task_name}\n\n{state.current_task_spec}"),
-        *state.tester_messages,
     ]
-
-    # Coder's rebuttal / note (populated once the rebuttal route is wired in coder_router)
-    # NOTE: This channel (coder_message_to_tester) documents the Coder's higher authority over
-    # implementation decisions. When non-empty, the Tester must re-examine before re-testing.
-    if state.coder_message_to_tester:
-        messages.append(
-            HumanMessage(
-                content=(
-                    "## Coder's Note on Your Previous Feedback\n\n"
-                    f"{state.coder_message_to_tester}\n\n"
-                    "The Coder has higher authority over implementation decisions."
-                )
-            )
-        )
 
     if state.tester_fix_request:
         messages.append(
@@ -1424,6 +1613,18 @@ async def tester(state: CodingCycleState):
                 )
             )
         )
+
+    if state.coder_message_to_tester:
+        messages.append(
+            HumanMessage(
+                content=(
+                    "\n## Coder's Note:\n\n"
+                    f"{state.coder_message_to_tester}\n\n"
+                )
+            )
+        )
+
+    messages.extend(state.tester_messages) # adding the message history
 
     if final_directives:
         messages.append(SystemMessage(content="\n\n".join(final_directives)))
@@ -1439,9 +1640,9 @@ async def tester(state: CodingCycleState):
     )
     if is_final_tester_round:
         tools = [tester_router]
-        llm = llm.bind_tools(tools, strict=True, tool_choice="tester_router")
+        llm = llm.bind_tools(tools, strict=False, tool_choice="tester_router")
     else:
-        llm = llm.bind_tools(tools, strict=True)
+        llm = llm.bind_tools(tools, strict=False)
 
     # ----- call llm
     response: AIMessage = await llm.ainvoke(

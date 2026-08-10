@@ -108,7 +108,7 @@ class CodingCycleState(BaseModel):
     manager_route_decision: Optional[Literal['tier1', 'tier2', ""]] = "" # it should match with tools/manager_router route options
     manager_tier2_router_decision: Optional[Literal['new_task_design', 'fix_other_task_spec', 'done', '']] = "" # it should match with tools/manager_tier2_router route options
     manager_analysis_report: str = "" # stores the analysis report from the routing phase for Tier 1/2
-    manager_tier_initialized: bool = False # flag to indicate if Tier 1/2 has initialized its context
+    manager_tier_initialized: bool = False # used to reset the manager's context if tier1/2 is chosen
     new_created_task_list: Annotated[list[str], operator.add] = Field(default_factory=list)
     manager_dag_rebuild: bool = False # to rebuild the DAG in the Task Done phase of manager
     pop_new_task: bool = True # to pop new task. Used in some special cases, like Tier 2 in manager
@@ -118,3 +118,9 @@ class CodingCycleState(BaseModel):
     coder_round: int = 1 # how many times coder can call tools, run, analyze... . It is added to prevent infinite-loops of run and fix
     tester_round: int = 1
     coder_tester_round: int = 0 # coder tester calls limit
+
+    # Manager rounds
+    manager_core_round: int = 1 # should start from 1, because adding to the round happens at the end of the node, in it's return statement
+    manager_tier1_round: int = 1
+    manager_tier2_design_round: int = 1
+    manager_tier2_fix_round: int = 1

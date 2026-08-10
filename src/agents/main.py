@@ -2,12 +2,13 @@ import asyncio
 from functools import partial
 import json
 import logging
+import httpx
 
 from dotenv import load_dotenv
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph import END, START, StateGraph
 from langgraph.prebuilt import ToolNode, tools_condition
-from langgraph.types import Send
+from langgraph.types import Send, RetryPolicy
 from langchain.messages import AIMessage
 from src.agents.nodes import (
     plannerB_base_design,
@@ -596,12 +597,26 @@ def manager_router(state: CodingCycleState, messages_key: str = 'manager_message
     return 'coder'
 
 async def coding_cycle(paper_arxiv_id: str):
+
+    retry_policy = RetryPolicy(
+        initial_interval=2.0,
+        backoff_factor=2.0,
+        max_attempts=3,
+        retry_on=(
+            ConnectionError, 
+            TimeoutError, 
+            httpx.RemoteProtocolError,
+            httpx.ReadTimeout
+        )
+        # Note: it will ONLY retry on these specific network interruptions
+    )
+
     graph_builder = StateGraph(CodingCycleState)
 
     # add nodes
-    graph_builder.add_node('manager', manager)
-    graph_builder.add_node("coder", coder)
-    graph_builder.add_node("tester", tester)
+    graph_builder.add_node('manager', manager, retry_policy=retry_policy)
+    graph_builder.add_node("coder", coder, retry_policy=retry_policy)
+    graph_builder.add_node("tester", tester, retry_policy=retry_policy)
     graph_builder.add_node("manager_tools", ToolNode(tools=MANAGER_TOOLS, messages_key='manager_messages'))
     graph_builder.add_node("coder_tools", ToolNode(tools=CODER_TOOLS, messages_key='coder_messages'))
     graph_builder.add_node("tester_tools", ToolNode(tools=TESTER_TOOLS, messages_key='tester_messages'))
@@ -665,6 +680,7 @@ async def coding_cycle(paper_arxiv_id: str):
     #     coder_task_done=False, # is needed ?
     #     test_task_done=False, # is needed ?
     # )
+
 
     # response = await graph.ainvoke(
     #     state
