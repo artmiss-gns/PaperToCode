@@ -28,6 +28,11 @@ base_logger = get_logger(name=__name__)
 _qdrant_lock = asyncio.Lock()
 tavily_client = AsyncTavilyClient(api_key=settings.tavily_api_key)
 
+# NOTE: When you add a new tool here, also decide whether it belongs in
+# HybridToolNode._PARALLEL_SAFE in nodes.py. Read-only tools and independent
+# subprocess launchers → add the name there too. Write tools, stateful tools,
+# or tools that depend on a prior read → leave it out; sequential is safe.
+
 @tool
 async def rag_search_tool(
     query_text: Annotated[Union[str, List[str]], Field(description="Single query string OR list of query strings. Use a list when you need to search for multiple concepts simultaneously. Each query should be highly specific technical keywords, variable names, or exact phrases (e.g., 'scaled dot-product formula', 'layer normalization epsilon'). Do not use conversational questions.")],
@@ -267,6 +272,16 @@ def build_file_tools(toolkit: FileToolkit, tool_list: list = None) -> List[Struc
             func=_safe(toolkit.run_code),
             args_schema=RunCodeArgs,
         ),
+        StructuredTool.from_function(
+            name="run_python_snippet",
+            description=(
+                "Execute a raw Python code string in the secure sandbox. "
+                "Use this tool to test logic, explore APIs, or verify your assumptions. "
+                "Do NOT manually use write_file and run_code for scratch scripts. Always use this tool."
+            ),
+            func=_safe(toolkit.execute_python_code),
+            args_schema=ExecutePythonCodeArgs,
+        ),
     ]
 
     if tool_list is None:
@@ -476,6 +491,8 @@ def write_task(
 
 @tool
 def log_project_update(
+    changelog: Annotated[str, InjectedState('changelog')],
+    tool_call_id: Annotated[str, InjectedToolCallId],
     entry: str = Field(description=(
         "The update/decision/convention to record. Format this as a structured Markdown block. "
         "Include sections like:\n"
@@ -485,7 +502,7 @@ def log_project_update(
         "- **Impact**: How does this affect other agents or future tasks?\n"
         "Keep it clear and concise."
     )),
-) -> str:
+) -> Command:
     """
     Append a new update, decision, or shared convention to the global changelog.
     WARNING: Do not log every single answer or minor fix! ONLY log decisions 
@@ -496,13 +513,14 @@ def log_project_update(
     """
     logger = logging.LoggerAdapter(base_logger, extra={"tool": "log_project_update"})
     
-    changelog_path: Path = settings.coding_cycle_config.coding_workspace_dir / "changelog.md"
-    
     timestamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     formatted_entry = f"## Update ({timestamp})\n{entry}\n\n"
     
-    with open(changelog_path, "a", encoding="utf-8") as f:
-        f.write(formatted_entry)
-        
-    logger.info("Changelog updated.")
-    return f"Successfully logged the update to {changelog_path.name}"
+    new_changelog = changelog + formatted_entry
+    logger.info("Changelog state updated.")
+    
+    tool_msg = ToolMessage(content="Successfully logged the update to the changelog.", tool_call_id=tool_call_id)
+    return Command(update={
+        "changelog": new_changelog,
+        "manager_messages": [tool_msg]
+    })

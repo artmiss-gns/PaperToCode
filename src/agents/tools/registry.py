@@ -9,6 +9,11 @@ must be used both in ToolNode(tools=...) at graph-construction time and in
 llm.bind_tools(...) inside the node functions — if these ever diverge into
 different FileToolkit instances, read-provenance tracking silently splits
 across two toolkits that don't know about each other.
+
+NOTE: When adding a new tool, also decide whether it belongs in
+HybridToolNode._PARALLEL_SAFE in nodes.py. Read-only tools and independent
+subprocess launchers → add the name there too. Write tools, stateful tools,
+or tools that depend on a prior read → leave it out; sequential is safe.
 """
 
 from src.agents.tools.file_ops import FileToolkit
@@ -38,7 +43,7 @@ _FILE_TOOL_NAMES = [
 
 # ! Make sure the tool list here matches the tools that are defined in the build_file_tools. 
 # ---- Manager toolkit
-manager_file_toolkit = FileToolkit(root_dir=_ROOT_DIR, max_grep_results=5)
+manager_file_toolkit = FileToolkit(root_dir=_ROOT_DIR, max_grep_results=5, role='manager')
 _manager_file_tools = build_file_tools(toolkit=manager_file_toolkit, tool_list=None) # tool list is None, hence the manager has access to all tools
 MANAGER_FILE_TOOLS = [*_manager_file_tools]
 MANAGER_TOOLS = MANAGER_FILE_TOOLS.copy() + [

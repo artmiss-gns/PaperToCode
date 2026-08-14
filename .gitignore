@@ -29,3 +29,6 @@ workspace_sandbox/
 test.ipynb
 
 scripts/
+.sim_history.json
+checkpoints.sqlite
+BACKLOG.md

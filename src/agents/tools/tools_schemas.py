@@ -73,3 +73,9 @@ class RunCodeArgs(BaseModel):
         description=f"Trim the output to {settings.coding_cycle_config.max_output_chars}. Keep the default (True) unless you need the full output.",
     )
     timeout: int = Field(default=60, description="Execution timeout in seconds.", le=300)
+class ExecutePythonCodeArgs(BaseModel):
+    code: str = Field(
+        ..., 
+        description="The raw Python code string to execute."
+    )
+    timeout: int = Field(default=60, description="Execution timeout in seconds.", le=300)

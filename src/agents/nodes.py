@@ -1,11 +1,17 @@
+import asyncio
 import logging
 import json
 import re
+import datetime
 from pathlib import Path
+from typing import Any
 
 from langchain.messages import AIMessage
 from langchain_core.messages import HumanMessage, SystemMessage, ToolMessage
+from langgraph.prebuilt import ToolNode
+from langgraph.prebuilt.tool_node import ToolRuntime, get_config_list
 from langgraph.types import Overwrite
+from langchain_core.runnables import RunnableConfig
 
 from src.agents.prompts import (
     PLANNER_A_ANCHOR_IDENTIFIER_SYSTEM_MESSAGE,
@@ -77,6 +83,93 @@ from src.rag.rag_utils import format_heading, get_headings, get_unique_heading
 from src.rag.vectore_store import PaperRetriever
 
 base_logger = get_logger(__name__)
+
+
+# -------------------------------- HybridToolNode --------------------------------
+
+class HybridToolNode(ToolNode):
+    """
+    ToolNode subclass that applies the same execution strategy as Claude Code:
+    - Tools that are purely read-only or independently safe run concurrently
+      (asyncio.gather) — parallel reads, web searches, run_code calls.
+    - Any batch that contains a state-mutating tool (file writes, task writes,
+      dependency installs) runs fully sequentially in declared order.
+
+    The sequential path preserves read-before-edit ordering enforced by
+    FileToolkit._read_hashes and avoids race conditions on shared files.
+    Only _afunc (the async path used by LangGraph) is overridden; the sync
+    path (_func) is intentionally left as-is (thread-pool, rarely hit).
+    """
+
+    # Tools safe to run concurrently: reads, searches, independent subprocesses.
+    # NOTE: when adding a new tool to registry.py, also add its name here
+    # if it is purely read-only or spawns an independent subprocess with no shared
+    # file state. Write tools, tools that depend on a prior read, and anything with
+    # side-effects must NOT be added — they default to sequential, which is safe.
+    _PARALLEL_SAFE: frozenset[str] = frozenset({
+        "read_file",
+        "list_directory",
+        "grep",
+        "tree",
+        "run_code",          # each call spawns its own isolated docker container
+        "run_python_snippet",
+        "web_search_tavily",
+        "rag_search_tool",
+    })
+
+    async def _afunc(
+        self,
+        input: list | dict | Any,
+        config: RunnableConfig,
+        runtime: ToolRuntime,
+    ) -> Any:
+        tool_calls, input_type = self._parse_input(input)
+        config_list = get_config_list(config, len(tool_calls))
+
+        tool_runtimes = []
+        for call, cfg in zip(tool_calls, config_list, strict=False):
+            state = self._extract_state(input, cfg)
+            tool_runtimes.append(ToolRuntime(
+                state=state,
+                tool_call_id=call["id"],
+                config=cfg,
+                context=runtime.context,
+                store=runtime.store,
+                stream_writer=runtime.stream_writer,
+                tools=list(self.tools_by_name.values()),
+                execution_info=runtime.execution_info,
+                server_info=runtime.server_info,
+            ))
+
+        coros = [
+            self._arun_one(call, input_type, tool_runtime)
+            for call, tool_runtime in zip(tool_calls, tool_runtimes, strict=False)
+        ]
+
+        all_parallel_safe = all(
+            call["name"] in self._PARALLEL_SAFE for call in tool_calls
+        )
+
+        if all_parallel_safe and len(coros) > 1:
+            base_logger.debug(
+                "HybridToolNode: running %d tool calls in parallel: %s",
+                len(tool_calls),
+                [c["name"] for c in tool_calls],
+            )
+            outputs = await asyncio.gather(*coros)
+        else:
+            if len(coros) > 1:
+                base_logger.debug(
+                    "HybridToolNode: running %d tool calls sequentially: %s",
+                    len(tool_calls),
+                    [c["name"] for c in tool_calls],
+                )
+            outputs = []
+            for coro in coros:
+                outputs.append(await coro)
+
+        return self._combine_tool_outputs(outputs, input_type)
+
 
 # -------------------------------- Planner A --------------------------------
 
@@ -898,21 +991,12 @@ async def manager(state: CodingCycleState):
             }
 
         rounds_remaining = settings.coding_cycle_config.manager_tier1_round_limit - state.manager_tier1_round
-        system_message = MANAGER_SYSTEM_PROMPT + "\n"
-        system_message += (
+        run_stats = (
             f"<run_stats>\n"
             f"Manager tier-1 round: {state.manager_tier1_round}/{settings.coding_cycle_config.manager_tier1_round_limit}"
             f" ({rounds_remaining} remaining)\n"
             f"</run_stats>\n"
         )
-
-        changelog_path: Path = settings.coding_cycle_config.coding_workspace_dir / "changelog.md"
-        if changelog_path.exists():
-            system_message += (
-                f"\n<changelog>\n"
-                f"{changelog_path.read_text(encoding='utf-8').strip()}\n"
-                f"</changelog>\n"
-            )
 
         final_directives = ""
         if is_final_tier1_round:
@@ -923,19 +1007,36 @@ async def manager(state: CodingCycleState):
             )
 
         messages = [
-            SystemMessage(content=system_message),
-            HumanMessage(
-                f"Mode: TIER 1 — Answer the Coder's Question\n\n"
-                f"Active task: {state.current_task_name}\n"
-                f"Task spec:\n{state.current_task_spec}\n\n"
-                f"<coder_report>\n{state.coder_message_to_manager}\n</coder_report>\n\n"
-                f"Routing analysis (from prior investigation):\n{state.manager_analysis_report}"
-            ),
-            *state.manager_messages,
+            SystemMessage(content=MANAGER_SYSTEM_PROMPT)
         ]
 
+        changelog = state.changelog
+        if changelog:
+            messages.append(SystemMessage(
+                content=f"<changelog>\n{changelog.strip()}\n</changelog>"
+            ))
+
+        # Static per-task context — forms the stable cache-key prefix
+        messages.append(HumanMessage(
+            content=(
+                f"Mode: TIER 1 — Answer the Coder's Question\n\n"
+                f"Active task: {state.current_task_name}\n"
+                f"Task spec:\n{state.current_task_spec}\n"
+            )
+        ))
+
+        messages.extend(state.manager_messages)
+
+        # Dynamic per-round context — injected last to keep older messages cacheable
+        dynamic_content = (
+            f"<coder_report>\n{state.coder_message_to_manager}\n</coder_report>\n\n"
+            f"Routing analysis (from prior investigation):\n{state.manager_analysis_report}\n\n"
+        )
+        dynamic_content += run_stats
         if final_directives:
-            messages.append(SystemMessage(content=f"System Directive:\n{final_directives}"))
+            dynamic_content += f"\nSystem Directive:\n{final_directives}"
+
+        messages.append(HumanMessage(content=dynamic_content.strip()))
 
         llm = get_openrouter_client(
             exclude_reasoning=False,
@@ -995,21 +1096,12 @@ async def manager(state: CodingCycleState):
             }
 
         rounds_remaining = settings.coding_cycle_config.manager_tier2_design_round_limit - state.manager_tier2_design_round
-        system_message = MANAGER_SYSTEM_PROMPT + "\n"
-        system_message += (
+        run_stats = (
             f"<run_stats>\n"
             f"Manager tier-2 task-design round: {state.manager_tier2_design_round}/{settings.coding_cycle_config.manager_tier2_design_round_limit}"
             f" ({rounds_remaining} remaining)\n"
             f"</run_stats>\n"
         )
-
-        changelog_path: Path = settings.coding_cycle_config.coding_workspace_dir / "changelog.md"
-        if changelog_path.exists():
-            system_message += (
-                f"\n<changelog>\n"
-                f"{changelog_path.read_text(encoding='utf-8').strip()}\n"
-                f"</changelog>\n"
-            )
 
         final_directives = ""
         if is_final_tier2_design_round:
@@ -1022,20 +1114,37 @@ async def manager(state: CodingCycleState):
             )
 
         messages = [
-            SystemMessage(content=system_message),
-            HumanMessage(
+            SystemMessage(content=MANAGER_SYSTEM_PROMPT)
+        ]
+
+        changelog = state.changelog
+        if changelog:
+            messages.append(SystemMessage(
+                content=f"<changelog>\n{changelog.strip()}\n</changelog>"
+            ))
+
+        # Static per-task context — forms the stable cache-key prefix
+        messages.append(HumanMessage(
+            content=(
                 f"Mode: TIER 2 — Task Redesign (New Task Design sub-phase)\n\n"
                 f"Dropped task: {state.current_task_name}\n"
                 f"Dropped task spec:\n{state.current_task_spec}\n\n"
-                f"Current DAG (for dependency reference):\n{state.dag}\n\n"
-                f"Routing analysis (from prior investigation):\n{state.manager_analysis_report}\n\n"
-                f"Tasks already created so far this session: {state.new_created_task_list}\n\n"
-            ),
-            *state.manager_messages,
-        ]
+                f"Current DAG (for dependency reference):\n{state.dag}\n"
+            )
+        ))
 
+        messages.extend(state.manager_messages)
+
+        # Dynamic per-round context — injected last to keep older messages cacheable
+        dynamic_content = (
+            f"Routing analysis (from prior investigation):\n{state.manager_analysis_report}\n\n"
+            f"Tasks already created so far this session: {state.new_created_task_list}\n\n"
+        )
+        dynamic_content += run_stats
         if final_directives:
-            messages.append(SystemMessage(content=f"System Directive:\n{final_directives}"))
+            dynamic_content += f"\nSystem Directive:\n{final_directives}"
+
+        messages.append(HumanMessage(content=dynamic_content.strip()))
 
         llm = get_openrouter_client(
             exclude_reasoning=False,
@@ -1095,21 +1204,12 @@ async def manager(state: CodingCycleState):
         # rounds (extend limit) rather than forcing a possibly-premature decision. 
 
         rounds_remaining = settings.coding_cycle_config.manager_tier2_fix_round_limit - state.manager_tier2_fix_round
-        system_message = MANAGER_SYSTEM_PROMPT + "\n"
-        system_message += (
+        run_stats = (
             f"<run_stats>\n"
             f"Manager tier-2 fix round: {state.manager_tier2_fix_round}/{settings.coding_cycle_config.manager_tier2_fix_round_limit}"
             f" ({rounds_remaining} remaining)\n"
             f"</run_stats>\n"
         )
-
-        changelog_path: Path = settings.coding_cycle_config.coding_workspace_dir / "changelog.md"
-        if changelog_path.exists():
-            system_message += (
-                f"\n<changelog>\n"
-                f"{changelog_path.read_text(encoding='utf-8').strip()}\n"
-                f"</changelog>\n"
-            )
 
         final_directives = ""
         if is_final_tier2_fix_round:
@@ -1122,19 +1222,36 @@ async def manager(state: CodingCycleState):
             )
 
         messages = [
-            SystemMessage(content=system_message),
-            *state.manager_messages,
-            HumanMessage(
-                f"Mode: TIER 2 — Fix Future/Past tasks phase (New Task Design sub-phase)\n\n"
-                f"Dropped task: {state.current_task_name}\n\n"
-                f"Current DAG (for dependency reference):\n{state.dag}\n\n"
-                f"Routing analysis (from prior investigation):\n{state.manager_analysis_report}\n\n"
-                f"The new tasks that are created:\n{state.new_created_task_list}\n\n"
-            ),
+            SystemMessage(content=MANAGER_SYSTEM_PROMPT)
         ]
 
+        changelog = state.changelog
+        if changelog:
+            messages.append(SystemMessage(
+                content=f"<changelog>\n{changelog.strip()}\n</changelog>"
+            ))
+
+        # Static per-task context — forms the stable cache-key prefix
+        messages.append(HumanMessage(
+            content=(
+                f"Mode: TIER 2 — Fix Future/Past tasks phase (New Task Design sub-phase)\n\n"
+                f"Dropped task: {state.current_task_name}\n\n"
+                f"Current DAG (for dependency reference):\n{state.dag}\n"
+            )
+        ))
+
+        messages.extend(state.manager_messages)
+
+        # Dynamic per-round context — injected last to keep older messages cacheable
+        dynamic_content = (
+            f"Routing analysis (from prior investigation):\n{state.manager_analysis_report}\n\n"
+            f"The new tasks that are created:\n{state.new_created_task_list}\n\n"
+        )
+        dynamic_content += run_stats
         if final_directives:
-            messages.append(SystemMessage(content=f"System Directive:\n{final_directives}"))
+            dynamic_content += f"\nSystem Directive:\n{final_directives}"
+
+        messages.append(HumanMessage(content=dynamic_content.strip()))
 
         llm = get_openrouter_client(
             exclude_reasoning=False,
@@ -1276,25 +1393,13 @@ async def manager(state: CodingCycleState):
 
         # --- Constructing the messages
         rounds_remaining = settings.coding_cycle_config.manager_core_round_limit - state.manager_core_round
-        system_message = MANAGER_SYSTEM_PROMPT + "\n"
-        system_message += (
+        run_stats = (
             f"<run_stats>\n"
             f"Manager core round: {state.manager_core_round}/{settings.coding_cycle_config.manager_core_round_limit}"
             f" ({rounds_remaining} remaining)\n"
             f"</run_stats>\n"
         )
 
-        # Inject changelog — overrides task spec on any conflict
-        changelog_path: Path = settings.coding_cycle_config.coding_workspace_dir / "changelog.md"
-        if changelog_path.exists():
-            system_message += (
-                f"\n<changelog>\n"
-                f"{changelog_path.read_text(encoding='utf-8').strip()}\n"
-                f"</changelog>\n"
-            )
-
-        # Final-round directives — injected last so they are the freshest context
-        # ? Changing it to one round BEFORE the final_round, so it has one chance to call a tool or sth
         final_directives = ""
         if is_final_manager_core_round:
             final_directives += (
@@ -1304,20 +1409,36 @@ async def manager(state: CodingCycleState):
             )
 
         messages = [
-            SystemMessage(content=system_message),
-            HumanMessage(
-                f"\nMode: MANAGER CORE\n\n"
-                f"Active task name:\n{state.current_task_name}\n\n"
-                f"Active task spec:\n{state.current_task_spec}\n\n"
-                f"Coder's escalation report:\n{state.coder_message_to_manager}\n\n"
-                f"DAG for your reference to find relevant tasks:\n{state.dag}\n\n"
-            ),
-            *state.manager_messages,
+            SystemMessage(content=MANAGER_SYSTEM_PROMPT)
         ]
 
+        # Inject changelog — overrides task spec on any conflict
+        changelog = state.changelog
+        if changelog:
+            messages.append(SystemMessage(
+                content=f"<changelog>\n{changelog.strip()}\n</changelog>"
+            ))
+
+        # Static per-task context — forms the stable cache-key prefix
+        messages.append(HumanMessage(
+            content=(
+                f"Mode: MANAGER CORE\n\n"
+                f"Active task name:\n{state.current_task_name}\n\n"
+                f"Active task spec:\n{state.current_task_spec}\n\n"
+                f"DAG for your reference to find relevant tasks:\n{state.dag}\n"
+            )
+        ))
+
+        messages.extend(state.manager_messages)
+
+        # Dynamic per-round context — injected last to keep older messages cacheable
+        # Coder's escalation report goes here (changes on each manager invocation)
+        dynamic_content = f"Coder's escalation report:\n{state.coder_message_to_manager}\n\n"
+        dynamic_content += run_stats
         if final_directives:
-            # ! Is it okay to append a SystemMessage at the end of the messages?
-            messages.append(SystemMessage(content=f"System Directive:\n{final_directives}"))
+            dynamic_content += f"\nSystem Directive:\n{final_directives}"
+
+        messages.append(HumanMessage(content=dynamic_content.strip()))
 
         llm = get_openrouter_client(
             exclude_reasoning=False,
@@ -1395,9 +1516,7 @@ async def coder(state: CodingCycleState):
     rounds_remaining = settings.coding_cycle_config.coder_round_limit - state.coder_round
     ct_remaining = settings.coding_cycle_config.coder_tester_round_limit - state.coder_tester_round
 
-    # CODER_SYSTEM_PROMPT is the base; run_stats are appended as a dynamic block.
-    system_message = CODER_SYSTEM_PROMPT + "\n"
-    system_message += (
+    run_stats = (
         f"<run_stats>\n"
         f"Tool-use round: {state.coder_round}/{settings.coding_cycle_config.coder_round_limit}"
         f" ({rounds_remaining} remaining)\n"
@@ -1405,15 +1524,6 @@ async def coder(state: CodingCycleState):
         f" ({ct_remaining} remaining)\n"
         f"</run_stats>\n"
     )
-
-    # Inject changelog — overrides task spec on any conflict
-    changelog_path: Path = settings.coding_cycle_config.coding_workspace_dir / "changelog.md"
-    if changelog_path.exists():
-        system_message += (
-            f"\n<changelog>\n"
-            f"{changelog_path.read_text(encoding='utf-8').strip()}\n"
-            f"</changelog>\n"
-        )
 
     # Final-round directives — injected last so they are the freshest context
     # ? Changing it ti one round BEFORE the final_round, so it has one chance to call a tool or sth
@@ -1432,43 +1542,56 @@ async def coder(state: CodingCycleState):
         )
 
     messages = [
-        SystemMessage(content=system_message),
-        HumanMessage(content=f"## Current Task: {state.current_task_name}\n\n{state.current_task_spec}"),
-        *state.coder_messages,
+        SystemMessage(content=CODER_SYSTEM_PROMPT)
     ]
+
+    # Inject changelog — overrides task spec on any conflict
+    changelog = state.changelog
+    if changelog:
+        messages.append(SystemMessage(
+            content=f"<changelog>\n{changelog.strip()}\n</changelog>"
+        ))
+
+    # Static per-task context — forms the stable cache-key prefix
+    # Only the task spec here; round-varying feedback goes after state.coder_messages
+    messages.append(HumanMessage(
+        content=f"Active task name:\n{state.current_task_name}\n"
+                f"Active task spec:\n{state.current_task_spec}"
+        )
+    )
+
+    messages.extend(state.coder_messages)
+
+    # Dynamic per-round context — injected last to keep older messages cacheable
+    dynamic_content = ""
 
     # Manager's answer to a prior escalation
     if state.manager_response_to_coder:
-        messages.append(
-            HumanMessage(
-                content=(
-                    "## Manager's Response to Your Escalation\n\n"
-                    f"{state.manager_response_to_coder}\n\n"
-                    "Apply this answer directly. If it introduces a new convention, "
-                    "the Manager has already logged it to changelog.md."
-                )
-            )
+        dynamic_content += (
+            "## Manager's Response to Your Escalation\n\n"
+            f"{state.manager_response_to_coder}\n\n"
+            "Apply this answer directly. If it introduces a new convention, "
+            "the Manager has already logged it to changelog.md.\n\n"
         )
 
     # Tester's failure report — prompt coder to diagnose before acting
     if state.tester_fix_request:
-        messages.append(
-            HumanMessage(
-                content=(
-                    "## Tester Feedback\n\n"
-                    f"{state.tester_fix_request}\n\n"
-                    "Before acting, diagnose the root cause:\n"
-                    "- Code bug → fix the implementation, then call coder_router(route='coder_task_done').\n"
-                    "- Spec contradiction → escalate via coder_router(route='report_to_manager').\n"
-                    "- Test error → explain why the test is wrong (reference the spec), "
-                    "then call coder_router(route='coder_task_done') unchanged."
-                    # TODO: If explanation is needed for tester, it should be added in the coder_router
-                )
-            )
+        dynamic_content += (
+            "## Tester Feedback\n\n"
+            f"{state.tester_fix_request}\n\n"
+            "Before acting, diagnose the root cause:\n"
+            "- Code bug → fix the implementation, then call coder_router(route='coder_task_done').\n"
+            "- Spec contradiction → escalate via coder_router(route='report_to_manager').\n"
+            "- Test error → explain why the test is wrong (reference the spec), "
+            "then call coder_router(route='coder_task_done') unchanged.\n"
+            # TODO: If explanation is needed for tester, it should be added in the coder_router
         )
 
+    dynamic_content += run_stats
     if final_directives:
-        messages.append(SystemMessage(content="\n\n".join(final_directives)))
+        dynamic_content += "\nSystem Directive:\n" + "\n\n".join(final_directives)
+
+    messages.append(HumanMessage(content=dynamic_content.strip()))
 
     # ----- setup the tools
     tools = CODER_TOOLS
@@ -1560,9 +1683,7 @@ async def tester(state: CodingCycleState):
     tester_rounds_remaining = settings.coding_cycle_config.tester_round_limit - state.tester_round
     ct_remaining = settings.coding_cycle_config.coder_tester_round_limit - state.coder_tester_round
 
-    # TESTER_SYSTEM_PROMPT is the base; run_stats are appended as a dynamic block.
-    system_message = TESTER_SYSTEM_PROMPT + "\n"
-    system_message += (
+    run_stats = (
         f"<run_stats>\n"
         f"Tester round: {state.tester_round}/{settings.coding_cycle_config.tester_round_limit}"
         f" ({tester_rounds_remaining} remaining)\n"
@@ -1570,15 +1691,6 @@ async def tester(state: CodingCycleState):
         f" ({ct_remaining} remaining)\n"
         f"</run_stats>\n"
     )
-
-    # Inject changelog — overrides task spec on any conflict
-    changelog_path: Path = settings.coding_cycle_config.coding_workspace_dir / "changelog.md"
-    if changelog_path.exists():
-        system_message += (
-            f"\n<changelog>\n"
-            f"{changelog_path.read_text(encoding='utf-8').strip()}\n"
-            f"</changelog>\n"
-        )
 
     # Final-round directives
     final_directives: list[str] = []
@@ -1597,37 +1709,49 @@ async def tester(state: CodingCycleState):
     # TODO: After Coder_Tester round is reached, what should happen exactly? Tester should test_pass=False, and Coder escalates to manager
 
     messages = [
-        SystemMessage(content=system_message),
-        HumanMessage(content=f"## Current Task: {state.current_task_name}\n\n{state.current_task_spec}"),
+        SystemMessage(content=TESTER_SYSTEM_PROMPT)
     ]
 
+    # Inject changelog — overrides task spec on any conflict
+    changelog = state.changelog
+    if changelog:
+        messages.append(SystemMessage(
+            content=f"<changelog>\n{changelog.strip()}\n</changelog>"
+        ))
+
+    # Static per-task context — forms the stable cache-key prefix
+    # Only the task spec here; round-varying feedback goes after state.tester_messages
+    messages.append(HumanMessage(
+        content=f"Active task name:\n{state.current_task_name}\n"
+                f"Active task spec:\n{state.current_task_spec}"
+        )
+    )
+
+    messages.extend(state.tester_messages)  # adding the message history
+
+    # Dynamic per-round context — injected last to keep older messages cacheable
+    dynamic_content = ""
+
     if state.tester_fix_request:
-        messages.append(
-            HumanMessage(
-                content=(
-                    "## Your Previous Feedback (Sent to Coder)\n"
-                    f"{state.tester_fix_request}\n\n"
-                    "The Coder has applied changes. Re-run your existing test file "
-                    f"(tests/{state.current_task_name}_test.py) and check whether the failures "
-                    "are resolved. If new issues appear, document them all before routing."
-                )
-            )
+        dynamic_content += (
+            "## Your Previous Feedback (Sent to Coder)\n"
+            f"{state.tester_fix_request}\n\n"
+            "The Coder has applied changes. Re-run your existing test file "
+            f"(tests/{state.current_task_name}_test.py) and check whether the failures "
+            "are resolved. If new issues appear, document them all before routing.\n\n"
         )
 
     if state.coder_message_to_tester:
-        messages.append(
-            HumanMessage(
-                content=(
-                    "\n## Coder's Note:\n\n"
-                    f"{state.coder_message_to_tester}\n\n"
-                )
-            )
+        dynamic_content += (
+            "## Coder's Note:\n\n"
+            f"{state.coder_message_to_tester}\n\n"
         )
 
-    messages.extend(state.tester_messages) # adding the message history
-
+    dynamic_content += run_stats
     if final_directives:
-        messages.append(SystemMessage(content="\n\n".join(final_directives)))
+        dynamic_content += "\nSystem Directive:\n" + "\n\n".join(final_directives)
+
+    messages.append(HumanMessage(content=dynamic_content.strip()))
 
     # ----- setup the tools
     tools = TESTER_TOOLS
@@ -1665,13 +1789,33 @@ async def tester(state: CodingCycleState):
             else:
                 tester_fix_request = tc["args"].get("tester_message_to_coder") or ""
                 logger.info("❌ Tester - Test failed. Reporting to coder.")
+            
+            # --- Log metrics for the tester node ---
+            try:
+                project_root = Path(__file__).resolve().parent.parent.parent
+                metrics_file = project_root / "logs" / "tester_metrics.jsonl"
+                metrics_file.parent.mkdir(exist_ok=True, parents=True)
+                
+                log_entry = {
+                    "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                    "arxiv_id": state.paper_arxiv_id,
+                    "task_name": state.current_task_name,
+                    "tester_round": state.tester_round,
+                    "test_passed": test_passed,
+                    "fix_request": None if test_passed else tester_fix_request
+                }
+                with open(metrics_file, "a", encoding="utf-8") as f:
+                    f.write(json.dumps(log_entry) + "\n")
+            except Exception as e:
+                logger.error(f"Failed to write tester metrics: {e}")
+
             break
 
     return {
         # 'tester_messages': [response] if not is_task_done else Overwrite([]),
         'tester_messages': [response],
         'coder_messages': Overwrite([]),  # clearing the coder messages. It is not done in its own state due to routing problems when the message history is cleared
-        'tester_fix_request': tester_fix_request,
+        'tester_fix_request': "" if test_passed else tester_fix_request, # resetting the value if test is passes.
         'coder_message_to_tester': "",  # clear the rebuttal channel once tester has seen it
         'coder_round': 0,
         'task_done': test_passed,  # the main task passed the test, going to the manager to pop next one

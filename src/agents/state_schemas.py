@@ -92,6 +92,7 @@ class CodingCycleState(BaseModel):
     current_task_name: str = ""
     current_task_spec: str = ""
     all_tasks_done: bool = False
+    changelog: str = ""
 
     # --- Message Histories ---
     manager_messages: Annotated[list[BaseMessage], add_messages] = Field(default_factory=list)

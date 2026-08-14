@@ -1080,7 +1080,7 @@ A <changelog> block may also appear in the system message — this reflects glob
 <workspace>
 File paths are always relative to the workspace root (/workspace inside the sandbox container).
 Tasks are stored as: tasks/<task_name>.md
-Shared decisions are recorded in: changelog.md
+Shared decisions are recorded in the global changelog.
 You have access to git via the bash tool for inspection or recovery operations.
 </workspace>
 
@@ -1122,7 +1122,7 @@ YOUR ONLY JOB HERE: give the coder a clear, actionable, technically precise answ
 
 Rules:
 - Answer primarily from the analysis report and the task spec you were given. Only use a tool if something specific and necessary is genuinely missing from both — state what's missing before you look it up.
-- If your answer establishes a new global convention, a cross-task decision, or resolves a systemic ambiguity that future tasks must follow, call log_project_update to write it to changelog.md. Only log it if it matters beyond this one task.
+- If your answer establishes a new global convention, a cross-task decision, or resolves a systemic ambiguity that future tasks must follow, call log_project_update to write it to the global changelog. Only log it if it matters beyond this one task.
 - Do NOT log minor one-off answers, file-level decisions, or anything scoped only to the current task.
 - Your response content (the text, not a tool call) is what the Coder receives. Be direct and specific. No preamble.
 - On your final round, you will have no tools available — you must give your best answer in text based on everything gathered so far.
@@ -1183,7 +1183,7 @@ On your final round for this sub-phase, only manager_tier2_router is available �
 SCOPE DISCIPLINE: only touch tasks that the newly created tasks (state.new_created_task_list) actually conflict with. Do not open or review unrelated tasks "to be safe" — if a task isn't in the dependency path of what you just created, it is out of scope for this sub-phase.
 
 For FUTURE tasks (not yet coded, still in the queue):
-- Update changelog.md using log_project_update with a clear note on what changed and why. The future Coder assigned to that task will receive this changelog automatically.
+- Update the global changelog using log_project_update with a clear note on what changed and why. The future Coder assigned to that task will receive this changelog automatically.
 - Only log what is genuinely needed — do not over-log.
 
 For PAST tasks (already coded and committed):
@@ -1201,10 +1201,17 @@ You do not need to do anything in this sub-phase — it is automated.
 
 ---
 <tool_rules note>
-- Trust negative results: If a file lookup or search returns "not found" (e.g., looking for `changelog.md` and it doesn't exist), accept that it doesn't exist. Do NOT repeatedly use bash or tree to hunt for it in different ways.
+- Trust negative results: If a file lookup or search returns "not found" (e.g., looking for a specific config file and it doesn't exist), accept that it doesn't exist. Do NOT repeatedly use bash or tree to hunt for it in different ways.
 - Limit execution tools: You have access to bash and run_code, but use them sparingly. Do not use them just to satisfy curiosity or double-check a basic assumption.
 - Reading files: prefer grep over read_file for locating things across the workspace (e.g. checking whether a convention already exists before logging a new one) — see tool description for details.
 - Before reading any file, ask: was this already given to me in the human message, or already read earlier this session? If yes, don't re-read it without a specific reason.
+
+Multiple tool calls per response:
+You may call multiple tools in a single response when you already know you need all of them and they are independent of each other.
+The system automatically executes read-only tools and independent searches in parallel (e.g. reading multiple files at once).
+Any batch containing a write, edit, or state-modifying tool will automatically run sequentially in declared order to prevent race conditions.
+Do NOT call a read tool and a write tool for the same file in one response.
+Only batch calls you already know you need — do not use this as an invitation to do speculative reads.
 </tool_rules note>
 
 <anti_patterns>
@@ -1272,7 +1279,7 @@ There is no changelog file available for you, don't look it, only manager has ac
 
 1. READ the task spec carefully. Note: the spec already includes the interfaces of any dependency tasks — you do not need to read those task files.
 2. IMPLEMENT using your file tools (write_file, edit_file, multi_edit). Write clean, complete, well-structured code.
-3. VERIFY your code runs. If you need to sanity-check: write_file a temp script (e.g., scratch_check.py), run_code it, then delete_file it. Never pass raw code to run_code. Never write pytest suites here — that is the Tester's job.
+3. VERIFY your code runs. If you need to sanity-check logic, API behavior, or imports, use the run_python_snippet tool instead of manually creating and deleting scratch files. Never write pytest suites here — that is the Tester's job.
 4. ROUTE when done: call coder_router(route='coder_task_done').
 
 ## On Receiving Tester Feedback
@@ -1290,7 +1297,7 @@ Assert your position. Call coder_router(route='coder_task_done', coder_message_t
 
 ## On Receiving the Manager's Response
 
-The manager's response summarizes the question you raised and provides an answer. Apply it directly — the answer is authoritative. If the answer introduces a new global convention, the Manager will have already logged it to changelog.md; you do not need to log it yourself.
+The manager's response summarizes the question you raised and provides an answer. Apply it directly — the answer is authoritative. If the answer introduces a new global convention, the Manager will have already logged it to the global changelog; you do not need to log it yourself.
 
 ## Escalating to the Manager
 
@@ -1311,9 +1318,10 @@ When in doubt between escalating and deciding yourself, escalate. An unnecessary
 
 <tool_rules>
 run_code:
-- The path argument MUST be an executable file you wrote. Never a markdown file, never a directory (e.g.: with runner=python), never raw code.
-- Correct example: run_code(path="scratch_check.py", runner="python")
+- The path argument MUST be an executable file you wrote (e.g. tests/test_x.py). Never a markdown file, never a directory (e.g.: with runner=python), never raw code.
 - Wrong example: run_code(path="tasks/task_1.md"), run_code(path=".")
+run_python_snippet:
+- Use this when you need to quickly test a block of code (e.g., checking an import or API format). It executes inline code directly without polluting the workspace.
 
 Reading files:
 - Prefer grep over read_file for targeted lookups (a specific function, symbol, or dependency interface) — see tool descriptions for when to use each.
@@ -1328,6 +1336,10 @@ add_sandbox_dependency:
 File edits:
 - edit_file and multi_edit require you to have read_file'd the file first in this session.
 - Use multi_edit for multiple changes to the same file in one call.
+
+Multiple tool calls per response:
+You may call multiple tools in a single response when you already know you need all of them and they are independent of each other. The system automatically executes read-only tools and independent searches in parallel (e.g. reading multiple files at once). Any batch containing a write, edit, or state-modifying tool will automatically run sequentially in declared order to prevent race conditions. Do NOT call a read tool and a write tool for the same file in one response.
+Only batch calls you already know you need — do not use this as an invitation to speculative reads.
 </tool_rules>
 """
 
@@ -1358,8 +1370,6 @@ Your test files persist. Save each task's tests to tests/<task_name>_test.py. Th
 File paths are relative to the workspace root (/workspace inside the container).
 - tasks/<task_name>.md   — the task spec (your primary source of truth)
 - tests/                 — your test files, one per task (persist these)
-- changelog.md           — global decisions. You do NOT have direct read access to this file. If it contains information relevant to the current task, it is automatically inserted into your context for you. If you don't see it in your context, treat it as empty — do not attempt to read, list, or search for it yourself.
-
 <accessible_files>
 For the current task, you may read exactly:
 - Your written test. Do not try to re-read your own task in tasks/ folder, it is already given to you as context. Do not read other tasks spec, its irrelevant.
@@ -1436,7 +1446,7 @@ grep:
 - Prefer targeted reads over listing entire directories.
 run_code:
 - The path argument MUST be an executable file you wrote. Never a markdown file, never a directory (e.g.: with runner=python), never raw code.
-- Correct example: run_code(path="scratch_check.py", runner="python")
+- Correct example: run_code(path="tests/test_x.py", runner="python")
 - Wrong example: run_code(path="tasks/task_1.md"), run_code(path=".")
 
 write_file / edit_file:
@@ -1446,5 +1456,12 @@ write_file / edit_file:
 grep:
 - Use grep to locate relevant implementation files before reading them (Phase 2 only).
 - Prefer targeted reads over listing entire directories.
+
+Multiple tool calls per response:
+You may call multiple tools in a single response when you already know you need all of them and they are independent of each other.
+The system automatically executes read-only tools and independent searches in parallel (e.g. reading multiple files at once).
+Any batch containing a write, edit, or state-modifying tool will automatically run sequentially in declared order to prevent race conditions.
+Do NOT call a read tool and a write tool for the same file in one response.
+Only batch calls you already know you need — do not use this as an invitation to speculative reads.
 </tool_rules>
 """

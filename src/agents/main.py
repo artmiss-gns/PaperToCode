@@ -27,6 +27,7 @@ from src.agents.nodes import (
     plannerA_local_gap_filling,
     plannerA_synthesizer,
     coder, tester, manager,
+    HybridToolNode,
 )
 from src.agents.state_schemas import (
     PlannerAState,
@@ -617,9 +618,9 @@ async def coding_cycle(paper_arxiv_id: str):
     graph_builder.add_node('manager', manager, retry_policy=retry_policy)
     graph_builder.add_node("coder", coder, retry_policy=retry_policy)
     graph_builder.add_node("tester", tester, retry_policy=retry_policy)
-    graph_builder.add_node("manager_tools", ToolNode(tools=MANAGER_TOOLS, messages_key='manager_messages'))
-    graph_builder.add_node("coder_tools", ToolNode(tools=CODER_TOOLS, messages_key='coder_messages'))
-    graph_builder.add_node("tester_tools", ToolNode(tools=TESTER_TOOLS, messages_key='tester_messages'))
+    graph_builder.add_node("manager_tools", HybridToolNode(tools=MANAGER_TOOLS, messages_key='manager_messages'))
+    graph_builder.add_node("coder_tools", HybridToolNode(tools=CODER_TOOLS, messages_key='coder_messages'))
+    graph_builder.add_node("tester_tools", HybridToolNode(tools=TESTER_TOOLS, messages_key='tester_messages'))
 
     # add edges
     graph_builder.add_edge(START, 'manager')

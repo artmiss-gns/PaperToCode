@@ -131,6 +131,10 @@ class FileToolkit:
         return candidate
 
     # -------------------- reset state --------------------
+    # FIXME: This is currently never called. It MUST be called whenever the LLM's 
+    # message history is wiped (e.g. state resets on new tasks). If we don't, 
+    # the toolkit's internal read-hashes accumulate forever, causing the toolkit 
+    # to allow edits to files the LLM has already forgotten (dropped from its context window).
     def _reset_read_state(self) -> None:
         """
         Clear all read-provenance tracking for this toolkit.
@@ -262,14 +266,23 @@ class FileToolkit:
     def write_file(self, path: str, content: str) -> str:
         """Create or fully overwrite a file. Updates the read-hash so an
         immediate edit_file call on the same content succeeds (writing
-        counts as knowing the current state)."""
+        counts as knowing the current state).
+
+        Uses explicit flush + fsync before returning so the Docker bind-mount
+        sees the complete file when run_code executes immediately after.
+        (Path.write_bytes() returns as soon as the OS page-cache accepts the
+        write, which can be before trailing bytes are visible to the container.)
+        """
         logger = logging.LoggerAdapter(base_logger)
         logger.info(f"🛠️ Write file tool. path: {path}")
 
         target = self._resolve(path)
         target.parent.mkdir(parents=True, exist_ok=True)
         data = content.encode("utf-8")
-        target.write_bytes(data)
+        with open(target, "wb") as f:
+            f.write(data)
+            f.flush()       # push Python's internal buffer → OS kernel buffer
+            os.fsync(f.fileno())  # push kernel buffer → storage (visible to Docker)
         self._read_hashes[str(target)] = _hash_bytes(data)
         return f"Wrote {len(data)} bytes to '{path}'."
 
@@ -456,6 +469,7 @@ class FileToolkit:
             "--user", "1000:1000",  # non-root inside the container
             "-v", f"{self.root_dir}:/workspace",
             "-w", "/workspace",
+            "-e", "PYTHONPATH=/workspace",
             "--memory=512m", "--cpus=1", "--pids-limit=100",
             settings.coding_cycle_config.sandbox_image,
             "timeout", str(timeout), "bash", "-c", command,
@@ -500,7 +514,60 @@ class FileToolkit:
                         current_data = p.read_bytes()
                         if _hash_bytes(current_data) != self._read_hashes[file_path_str]:
                             self._read_hashes.pop(file_path_str, None)
-                    except OSError:
+                    except Exception:
+                        self._read_hashes.pop(file_path_str, None)
+
+    def execute_python_code(self, code: str, timeout: int = 60) -> str:
+        """
+        Run a Python snippet in the sandbox by piping it to standard input.
+        """
+        logger = logging.LoggerAdapter(base_logger)
+        logger.info("🛠️ Execute python code tool (stdin).")
+        
+        try:
+            docker_cmd = [
+                "docker", "run", "--rm", "-i",
+                "--user", "1000:1000",
+                "-v", f"{self.root_dir}:/workspace",
+                "-w", "/workspace",
+                "-e", "PYTHONPATH=/workspace",
+                "--memory=512m", "--cpus=1", "--pids-limit=100",
+                settings.coding_cycle_config.sandbox_image,
+                "timeout", str(timeout), "python", "-"
+            ]
+            
+            result = subprocess.run(
+                docker_cmd,
+                input=code,
+                capture_output=True,
+                text=True,
+                timeout=timeout + 10,
+            )
+            
+            if result.returncode == 125 or "Cannot connect to the Docker daemon" in result.stderr:
+                raise InfrastructureError(f"Host infrastructure failure: {result.stderr.strip()}")
+
+            stdout = _trim(result.stdout)
+            stderr = _trim(result.stderr)
+            return (
+                f"$ python <scratch_script>\n"
+                f"exit_code: {result.returncode}\n"
+                f"stdout:\n{stdout}\n"
+                f"stderr:\n{stderr}"
+            )
+        except subprocess.TimeoutExpired:
+            return f"ERROR: command exceeded {timeout}s and was killed."
+        finally:
+            # Invalidate tracked read-hashes just like run_code
+            for file_path_str in list(self._read_hashes.keys()):
+                p = Path(file_path_str)
+                if not p.is_file():
+                    self._read_hashes.pop(file_path_str, None)
+                else:
+                    try:
+                        new_hash = hashlib.sha256(p.read_bytes()).hexdigest()
+                        self._read_hashes[file_path_str] = new_hash
+                    except Exception:
                         self._read_hashes.pop(file_path_str, None)
 
 
@@ -531,6 +598,7 @@ class FileToolkit:
                 "--user", "1000:1000",
                 "-v", f"{self.root_dir}:/workspace",
                 "-w", "/workspace",
+                "-e", "PYTHONPATH=/workspace",
                 "--memory=512m", "--cpus=1", "--pids-limit=100",
                 settings.coding_cycle_config.sandbox_image,
                 "timeout", str(timeout), runner, rel_path
