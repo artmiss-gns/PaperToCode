@@ -163,7 +163,7 @@ def _safe(fn):
     def wrapped(*args, **kwargs):
         try:
             return fn(*args, **kwargs)
-        except FileToolError as e:
+        except Exception as e:
             return f"ERROR: {type(e).__name__}: {e}"
 
     return wrapped
@@ -207,10 +207,11 @@ def build_file_tools(toolkit: FileToolkit, tool_list: list = None) -> List[Struc
         StructuredTool.from_function(
             name="multi_edit",
             description=(
-                "Apply several edits to one file atomically: either all "
-                "succeed or none are written. Use this instead of multiple "
-                "edit_file calls when making several related changes to the "
-                "same file, to avoid a partial-failure state."
+                "Apply a batch of old_string -> new_string edits to a single file. "
+                "Use this tool when you need to make changes in multiple different locations/lines "
+                "within the same file in one go. The batch is atomic: every edit is validated "
+                "in sequence (each old_string must be found exactly once). Nothing is written to "
+                "disk unless the entire batch succeeds."
             ),
             func=_safe(toolkit.multi_edit),
             args_schema=MultiEditArgs,
@@ -229,19 +230,22 @@ def build_file_tools(toolkit: FileToolkit, tool_list: list = None) -> List[Struc
         ),
         StructuredTool.from_function(
             name="delete_file",
-            description="Delete a file.",
+            description="Delete one or more files.",
             func=_safe(toolkit.delete_file),
             args_schema=DeleteFileArgs,
         ),
         StructuredTool.from_function(
             name="grep",
             description=(
-                "Search file contents for a text or regex pattern. Returns "
-                "'relative/path:line: matched line' for each hit, capped and "
-                "truncated if there are too many results. Use this to find "
-                "where a function/class/variable is defined or used — e.g. "
-                "in a dependency file — before reading it with read_file. "
-                "Prefer this over read_file when searching for a specific symbol, signature, or pattern rather than needing full file content. Returns file size (lines/chars) alongside matches to help you decide whether a full read is warranted."
+                "Search file contents for a text or regex pattern. "
+                "Returns up to max_grep_results matching lines, each shown "
+                "with 2 lines of surrounding context (ripgrep -C 2 style): "
+                "the file path and total line count as a header, then context "
+                "lines numbered inline with '→' marking the match. Non-adjacent "
+                "match groups within a file are separated by '--'. "
+                "Use this to locate a function/class/variable before reading it "
+                "with read_file — it's cheaper and gives you the exact line "
+                "number to pass to read_file's offset parameter."
             ),
             func=_safe(toolkit.grep),
             args_schema=GrepArgs,
@@ -275,9 +279,9 @@ def build_file_tools(toolkit: FileToolkit, tool_list: list = None) -> List[Struc
         StructuredTool.from_function(
             name="run_python_snippet",
             description=(
-                "Execute a raw Python code string in the secure sandbox. "
-                "Use this tool to test logic, explore APIs, or verify your assumptions. "
-                "Do NOT manually use write_file and run_code for scratch scripts. Always use this tool."
+                "Execute a short, single-purpose raw Python code string in the secure sandbox (rough guideline: under ~20 lines, no multi-step setup). "
+                "Use this for quick checks: testing a block of logic, exploring an API, or verifying an assumption. "
+                "For longer verification scripts — multiple assertions/checks, helper functions, or multi-step setup — use write_file to create a scratch script (e.g. scratch/verify_<name>.py) and run_code to execute it. That lets you patch a single bug with edit_file instead of regenerating the whole script from scratch on every retry."
             ),
             func=_safe(toolkit.execute_python_code),
             args_schema=ExecutePythonCodeArgs,
@@ -319,7 +323,8 @@ def add_sandbox_dependency(packages: list[str]) -> str:
         cwd=settings.coding_cycle_config.sandbox_build_dir, capture_output=True, text=True, timeout=600,
     )
     if result.returncode != 0:
-        return f"Added {new_pkgs} to requirements, but REBUILD FAILED:\n{result.stderr[-1500:]}"
+        settings.coding_cycle_config.sandbox_requirements_path.write_text("\n".join(current) + ("\n" if current else ""))
+        return f"Added {new_pkgs} to requirements, but REBUILD FAILED, reverting changes:\n{result.stderr[-1500:]}"
 
     return f"Added {new_pkgs}, image rebuilt successfully."
 
@@ -362,7 +367,9 @@ def coder_router(
 @tool
 def tester_router(
     test_pass: bool,
-    tester_message_to_coder: Optional[str] = "",
+    request_more_rounds: Annotated[bool, "Set to True EXPLICITLY if you need more rounds to finish testing (e.g. tests not yet run). Otherwise False."],
+    tester_message_to_coder: Annotated[Optional[str], "Required when test_pass=False. Provide a clear summary of what failed."] = "",
+    reason_for_more_rounds: Annotated[Optional[str], "Required when request_more_rounds=True. State what is incomplete."] = "",
 ) -> dict:
     """
     Call this tool when you have finished your testing round.
@@ -376,10 +383,16 @@ def tester_router(
             Provide a clear, structured summary of what failed: which test,
             what the expected vs. actual output was, and any relevant
             tracebacks. Leave empty when test_pass=True.
+        request_more_rounds: Set to True EXPLICITLY if you cannot reach a sound verdict this
+            round (e.g. tests not yet run or test script is broken). If you need more rounds, you MUST set this parameter to True, do not just mention it in the message. One-time extension — no second request.
+        reason_for_more_rounds: Required when request_more_rounds=True.
+            State what is incomplete and what you will do in the bonus rounds.
     """
     return {
         'test_pass': test_pass,
         'tester_message_to_coder': tester_message_to_coder,
+        'request_more_rounds': request_more_rounds,
+        'reason_for_more_rounds': reason_for_more_rounds,
     }
 
 @tool

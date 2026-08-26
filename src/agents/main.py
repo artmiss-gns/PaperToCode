@@ -570,6 +570,8 @@ def tester_router(state: CodingCycleState, messages_key: str = 'tester_messages'
         # there is a tool call
         for tc in messages[-1].tool_calls:
             if tc.get('name') == 'tester_router':
+                if tc.get('args').get('request_more_rounds'):
+                    return 'tester'
                 if tc.get('args')['test_pass']:
                     return 'manager'
                 else:

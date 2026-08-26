@@ -31,8 +31,9 @@ RUN groupadd -g 1000 sandbox && \
 # cached by Docker and only re-runs when sandbox-requirements.txt actually
 # changes — this is what keeps per-call container startup fast, instead of
 # reinstalling torch/numpy on every bash/run_code/run_tests call.
+COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /bin/
 COPY sandbox-requirements.txt /tmp/sandbox-requirements.txt
-RUN pip install --no-cache-dir -r /tmp/sandbox-requirements.txt
+RUN uv pip install --system --no-cache --extra-index-url https://download.pytorch.org/whl/cpu -r /tmp/sandbox-requirements.txt
 
 # /workspace is where file_ops.py bind-mounts root_dir (-v {root_dir}:/workspace).
 # Created here so it exists with the right ownership before any container

@@ -100,7 +100,7 @@ def get_chatopenai_client(
     reasoning_budget: Optional[int] = None,
     exclude_reasoning: bool = False,
     timeout: Optional[float] = None,
-    max_retries: Optional[int] = None,
+    max_retries: Optional[int] = 5,
     extra_body: Optional[dict] = None,
 ) -> ChatOpenAI:
     """
@@ -164,15 +164,16 @@ def get_chatopenai_client(
 
 
 # qwen/qwen3.7-flash
+# google/gemini-3.7-flash
+# ~deepseek/deepseek-v4-flash-latest
 def get_openrouter_client(
+    # model: str ='stealth/ox-alpha',
     model: str = '~deepseek/deepseek-v4-flash-latest', # default model
     temperature: Optional[float] = None,
     max_tokens: Optional[int] = None,
     top_p: Optional[float] = None,
     reasoning_effort: Optional[Literal["none", "minimal", "low", "medium", "high", "xhigh", "max"]] = None,
     exclude_reasoning: bool = False,
-    timeout: Optional[float] = None,
-    max_retries: Optional[int] = 5,
     # provider_order: Optional[list[str]] = None,
     extra_model_kwargs: Optional[Dict[str, Any]] = None,
 ) -> ChatOpenRouter:
@@ -186,8 +187,6 @@ def get_openrouter_client(
         "temperature": temperature,
         "max_tokens": max_tokens,
         "top_p": top_p,
-        "timeout": timeout,
-        "max_retries": max_retries,
     }
 
     # OpenRouter now supports these directly on the class
@@ -243,9 +242,17 @@ OPENROUTER_MODEL_DEFAULTS = {
     "deepseek/deepseek-v4-flash": {
         "extra_body": {
             "provider": {
-                "order": ["baidu", "gmicloud/fp8", "parasail/fp8"],
+                "order": ["gmicloud/fp8", "parasail/fp8", "baidu"],
                 "sort": "throughput",
-                "allow_fallbacks": False # ! this prevents from using other models that are not in the list above
+                "allow_fallbacks": False # ! this prevents from using other providers that are not in the list above
+            }
+        }
+    },
+    "~deepseek/deepseek-v4-flash-latest":{
+        "extra_body": {
+            "provider": {
+                "order": ["baidu/fp8", "AtlasCloud", "Fireworks"],
+                "allow_fallbacks": False # Strict routing prevents cache drops
             }
         }
     },

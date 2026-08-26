@@ -6,7 +6,7 @@ import re
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import List, Optional, Tuple, Any, Dict, Union
 from src.core.config import settings
 from src.core.logger import get_logger
 import logging
@@ -83,6 +83,15 @@ class FileToolkit:
     denied_paths: set[str] = field(default_factory=set)
     _read_hashes: dict = field(default_factory=dict, init=False, repr=False)
 
+    # Noise directories/files always hidden from list_directory and tree.
+    _ALWAYS_IGNORED: frozenset = field(
+        default=frozenset({
+            "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache",
+            ".git", ".tox", ".eggs", "*.egg-info",
+        }),
+        init=False, repr=False,
+    )
+
     def __post_init__(self) -> None:
         self.root_dir = str(Path(self.root_dir).resolve())
         os.makedirs(self.root_dir, exist_ok=True)
@@ -149,13 +158,27 @@ class FileToolkit:
         """
         self._read_hashes.clear()
 
+    def _is_denied(self, abs_path: Path) -> bool:
+        """Return True if abs_path falls under any denied path."""
+        try:
+            rel = abs_path.relative_to(self.root_dir)
+        except ValueError:
+            return False
+        for denied in self.denied_paths:
+            try:
+                rel.relative_to(denied)
+                return True
+            except ValueError:
+                pass
+        return False
+
     # -------------------- read --------------------
 
     def read_file(
         self,
         path: str,
         offset: Optional[int] = None,
-        limit: Optional[int] = None,
+        limit: Optional[int] = 10,
     ) -> str:
         """
         Full read (offset/limit both None) or windowed read (1-indexed,
@@ -205,6 +228,8 @@ class FileToolkit:
         
         lines = []
         for e in entries:
+            if self._is_denied(e) or e.name in self._ALWAYS_IGNORED:
+                continue
             if e.is_dir():
                 lines.append(f"[dir]  {e.name}")
             else:
@@ -237,9 +262,11 @@ class FileToolkit:
                 return [f"{prefix}└── ... (max depth {max_depth} reached)"]
             
             try:
-                entries = sorted(dir_path.iterdir(), key=lambda p: (p.is_file(), p.name))
+                all_entries = sorted(dir_path.iterdir(), key=lambda p: (p.is_file(), p.name))
             except PermissionError:
                 return [f"{prefix}└── ... (permission denied)"]
+
+            entries = [e for e in all_entries if not self._is_denied(e) and e.name not in self._ALWAYS_IGNORED]
 
             lines = []
             for i, entry in enumerate(entries):
@@ -272,6 +299,11 @@ class FileToolkit:
         sees the complete file when run_code executes immediately after.
         (Path.write_bytes() returns as soon as the OS page-cache accepts the
         write, which can be before trailing bytes are visible to the container.)
+
+        Batching with run_code: if you are writing a scratch or verification
+        script, you may include a run_code call for it in the same response.
+        The tool executor guarantees write_file finishes
+        before run_code starts — there is no race condition.
         """
         logger = logging.LoggerAdapter(base_logger)
         logger.info(f"🛠️ Write file tool. path: {path}")
@@ -284,20 +316,29 @@ class FileToolkit:
             f.flush()       # push Python's internal buffer → OS kernel buffer
             os.fsync(f.fileno())  # push kernel buffer → storage (visible to Docker)
         self._read_hashes[str(target)] = _hash_bytes(data)
-        return f"Wrote {len(data)} bytes to '{path}'."
+        line_count = len(content.splitlines())
+        return f"Wrote {line_count} lines ({len(data)} bytes) to '{path}'."
 
-    def delete_file(self, path: str) -> str:
-        """Delete a file. Used by Manager to clear code for a superseded
-        task version."""
+    def delete_file(self, paths: Union[str, List[str]]) -> str:
+        """Delete one or more files."""
         logger = logging.LoggerAdapter(base_logger)
-        logger.info(f"🛠️ Delete file tool. path: {path}")
+        logger.info(f"🛠️ Delete file tool. paths: {paths}")
 
-        target = self._resolve(path)
-        if not target.is_file():
-            raise FileToolError(f"'{path}' does not exist or is not a file.")
-        target.unlink()
-        self._read_hashes.pop(str(target), None)
-        return f"Deleted '{path}'."
+        if isinstance(paths, str):
+            paths = [paths]
+
+        deleted = []
+        for p in paths:
+            target = self._resolve(p)
+            if not target.is_file():
+                raise FileToolError(f"'{p}' does not exist or is not a file.")
+            target.unlink()
+            self._read_hashes.pop(str(target), None)
+            deleted.append(p)
+            
+        if len(deleted) == 1:
+            return f"Deleted '{deleted[0]}'."
+        return f"Deleted {len(deleted)} files: {', '.join(deleted)}."
 
     # -------------------- edit --------------------
 
@@ -356,9 +397,9 @@ class FileToolkit:
         self._read_hashes[str(target)] = _hash_bytes(new_data)
         return f"Edited '{path}' (1 replacement)."
 
-    def multi_edit(self, path: str, edits: List[Tuple[str, str]]) -> str:
+    def multi_edit(self, path: str, edits: Dict[str, str]) -> str:
         """
-        Apply a batch of (old_string, new_string) edits to one file
+        Apply a batch of old_string -> new_string edits to one file
         atomically: every edit is validated in sequence against an in-memory
         copy first (each old_string must be found exactly once, considering
         prior edits in the batch already applied). Nothing is written to
@@ -371,7 +412,8 @@ class FileToolkit:
         current = self._check_read_before_edit(target)
         text = current.decode("utf-8", errors="replace")
 
-        for i, (old_string, new_string) in enumerate(edits):
+        for i, (old_string, new_string) in enumerate(edits.items()):
+
             count = text.count(old_string)
             if count == 0:
                 raise NoMatchError(
@@ -392,11 +434,12 @@ class FileToolkit:
 
     # -------------------- search --------------------
 
-    def grep(self, pattern: str, path: str = ".", regex: bool = False) -> str:
+    def grep(self, pattern: str, path: str = ".", regex: bool = False, context: int = 2) -> str:
         """
         Search file contents under `path` for `pattern`. Plain substring
         match by default; set regex=True for a regex pattern. Returns up to
-        self.max_grep_results hits as 'relative/path:line: matched_line'.
+        self.max_grep_results matching lines, each shown with `context` lines
+        of surrounding context (default 2) in ripgrep style.
 
         Answers a different question than read_file: "where is this" rather
         than "show me this known location". Reuses _resolve for the same
@@ -410,7 +453,8 @@ class FileToolkit:
             raise FileToolError(f"'{path}' does not exist.")
 
         matcher = re.compile(pattern) if regex else None
-        results: List[str] = []
+        blocks: List[str] = []   # one entry per file that has matches
+        match_count = 0
         truncated = False
 
         files = [base] if base.is_file() else sorted(base.rglob("*"))
@@ -421,28 +465,57 @@ class FileToolkit:
                 text = f.read_text(encoding="utf-8", errors="ignore")
             except OSError:
                 continue
-            
-            char_count = len(text)
+
             file_lines = text.splitlines()
             line_count = len(file_lines)
-            
             rel = f.relative_to(self.root_dir)
-            for lineno, line in enumerate(file_lines, start=1):
+
+            # Collect 0-based indices of matching lines
+            match_indices: List[int] = []
+            for i, line in enumerate(file_lines):
                 hit = bool(matcher.search(line)) if regex else (pattern in line)
                 if hit:
-                    if len(results) >= self.max_grep_results:
+                    if match_count >= self.max_grep_results:
                         truncated = True
                         break
-                    results.append(f"{rel} ({char_count} chars, {line_count} lines):{lineno}: {line.strip()}")
+                    match_indices.append(i)
+                    match_count += 1
+
+            if not match_indices:
+                continue
+
+            # Build context windows, merging overlapping ranges
+            # Each range: [start, end] inclusive, 0-based
+            ranges: List[Tuple[int, int]] = []
+            for idx in match_indices:
+                lo = max(0, idx - context)
+                hi = min(line_count - 1, idx + context)
+                if ranges and lo <= ranges[-1][1] + 1:
+                    ranges[-1] = (ranges[-1][0], max(ranges[-1][1], hi))
+                else:
+                    ranges.append((lo, hi))
+
+            match_set = set(match_indices)
+            file_header = f"{rel} ({line_count} lines)"
+            file_parts: List[str] = [file_header]
+            for r_idx, (lo, hi) in enumerate(ranges):
+                if r_idx > 0:
+                    file_parts.append("--")
+                for i in range(lo, hi + 1):
+                    prefix = "→" if i in match_set else " "
+                    file_parts.append(f"  {prefix} {i + 1:>4} | {file_lines[i]}")
+
+            blocks.append("\n".join(file_parts))
+
             if truncated:
                 break
 
-        if not results:
+        if not blocks:
             return f"No matches for '{pattern}' under '{path}'."
-        out = "\n".join(results)
+        out = "\n\n".join(blocks)
         if truncated:
             out += (
-                f"\n... truncated at {self.max_grep_results} results. "
+                f"\n... truncated at {self.max_grep_results} matches. "
                 "Narrow the pattern or path to see more."
             )
         return out
@@ -522,7 +595,8 @@ class FileToolkit:
         Run a Python snippet in the sandbox by piping it to standard input.
         """
         logger = logging.LoggerAdapter(base_logger)
-        logger.info("🛠️ Execute python code tool (stdin).")
+        snippet = code.strip().split('\n')[0][:50] + "..." if code else ""
+        logger.info(f"🛠️ Execute python code tool (stdin). snippet: {snippet}")
         
         try:
             docker_cmd = [
@@ -641,3 +715,62 @@ class FileToolkit:
                                 self._read_hashes.pop(file_path_str, None)
                         except OSError:
                             self._read_hashes.pop(file_path_str, None)
+
+    def run_python_snippet(self, code: str, timeout: int = 60, trim_output: bool = True) -> str:
+        """
+        Execute an inline Python snippet securely via stdin piping in the Docker container.
+        Eliminates the need to manually create and delete scratch files.
+        """
+        logger = logging.LoggerAdapter(base_logger)
+        logger.info("🛠️ Run Python snippet tool.")
+        
+        docker_cmd = [
+            "docker", "run", "--rm", "-i",
+            "--user", "1000:1000",
+            "-v", f"{self.root_dir}:/workspace",
+            "-w", "/workspace",
+            "-e", "PYTHONPATH=/workspace",
+            "--memory=512m", "--cpus=1", "--pids-limit=100",
+            settings.coding_cycle_config.sandbox_image,
+            "timeout", str(timeout), "python3", "-"
+        ]
+        
+        try:
+            result = subprocess.run(
+                docker_cmd,
+                input=code,
+                capture_output=True,
+                text=True,
+                timeout=timeout + 10,
+            )
+
+            if result.returncode == 125 or "Cannot connect to the Docker daemon" in result.stderr:
+                raise InfrastructureError(f"Host infrastructure failure: {result.stderr.strip()}")
+
+            stdout = _trim(result.stdout) if trim_output else result.stdout
+            stderr = _trim(result.stderr)
+            return (
+                f"$ python3 -c '...'\n"
+                f"exit_code: {result.returncode}\n"
+                f"stdout:\n{stdout}\n"
+                f"stderr:\n{stderr}"
+            )
+        except subprocess.TimeoutExpired:
+            return (
+                f"$ python3 -c '...'\n"
+                f"ERROR: command exceeded {timeout}s and was killed."
+            )
+        finally:
+            # Code execution could create outputs/modify files (e.g. models, logs).
+            # We invalidate tracked read-hashes just like we do in bash.
+            for file_path_str in list(self._read_hashes.keys()):
+                p = Path(file_path_str)
+                if not p.is_file():
+                    self._read_hashes.pop(file_path_str, None)
+                else:
+                    try:
+                        current_data = p.read_bytes()
+                        if _hash_bytes(current_data) != self._read_hashes[file_path_str]:
+                            self._read_hashes.pop(file_path_str, None)
+                    except OSError:
+                        self._read_hashes.pop(file_path_str, None)

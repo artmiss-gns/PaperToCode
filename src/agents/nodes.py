@@ -32,6 +32,7 @@ from src.agents.prompts import (
     CODER_SYSTEM_PROMPT,
     TESTER_SYSTEM_PROMPT,
     CODER_ESCALATION_SUMMARY_SYSTEM_PROMPT,
+    CODING_CONVENTIONS,
 )
 from src.agents.schemas import (
     FilterOutput,
@@ -751,7 +752,7 @@ async def plannerB_task_writer(state: PlannerBTaskWriterState):
         # model='nvidia/nemotron-3-ultra-550b-a55b:free',
         # reasoning_budget=settings.plannerB_config.task_writer_thinking_budget,
         reasoning_effort=settings.plannerB_config.task_writer_reasoning_effort,
-        exclude_reasoning=False,
+        exclude_reasoning=True,
     )
 
     task_name = state.task['name']
@@ -798,7 +799,7 @@ async def plannerB_task_eval(state: PlannerBTaskEvalState):
     llm = get_chatopenai_client(
         model="deepseek/deepseek-v4-flash",
         # model='z-ai/glm-5.2',
-        exclude_reasoning=False,
+        exclude_reasoning=True,
         reasoning_budget=settings.plannerB_config.task_eval_reasoning_effort,
     )
 
@@ -864,7 +865,7 @@ async def plannerB_task_eval_fixer(state: PlannerBTaskEvalState):
     llm = get_chatopenai_client(
         model='deepseek/deepseek-v4-flash',
         # model='z-ai/glm-5.2',
-        exclude_reasoning=False,
+        exclude_reasoning=True,
         reasoning_budget=settings.plannerB_config.task_eva_fix_reasoning_effort,
     )
 
@@ -1033,13 +1034,13 @@ async def manager(state: CodingCycleState):
             f"Routing analysis (from prior investigation):\n{state.manager_analysis_report}\n\n"
         )
         dynamic_content += run_stats
-        if final_directives:
-            dynamic_content += f"\nSystem Directive:\n{final_directives}"
-
         messages.append(HumanMessage(content=dynamic_content.strip()))
+        
+        if final_directives:
+            messages.append(SystemMessage(content=final_directives.strip()))
 
         llm = get_openrouter_client(
-            exclude_reasoning=False,
+            exclude_reasoning=True,
             reasoning_effort=settings.coding_cycle_config.manager_reasoning_effort,
         )
         tools = MANAGER_FILE_TOOLS.copy()
@@ -1141,13 +1142,13 @@ async def manager(state: CodingCycleState):
             f"Tasks already created so far this session: {state.new_created_task_list}\n\n"
         )
         dynamic_content += run_stats
-        if final_directives:
-            dynamic_content += f"\nSystem Directive:\n{final_directives}"
-
         messages.append(HumanMessage(content=dynamic_content.strip()))
+        
+        if final_directives:
+            messages.append(SystemMessage(content=final_directives.strip()))
 
         llm = get_openrouter_client(
-            exclude_reasoning=False,
+            exclude_reasoning=True,
             reasoning_effort=settings.coding_cycle_config.manager_reasoning_effort,
         )
         tools = MANAGER_FILE_TOOLS.copy()
@@ -1248,13 +1249,13 @@ async def manager(state: CodingCycleState):
             f"The new tasks that are created:\n{state.new_created_task_list}\n\n"
         )
         dynamic_content += run_stats
-        if final_directives:
-            dynamic_content += f"\nSystem Directive:\n{final_directives}"
-
         messages.append(HumanMessage(content=dynamic_content.strip()))
+        
+        if final_directives:
+            messages.append(SystemMessage(content=final_directives.strip()))
 
         llm = get_openrouter_client(
-            exclude_reasoning=False,
+            exclude_reasoning=True,
             reasoning_effort=settings.coding_cycle_config.manager_reasoning_effort,
         )
         tools = MANAGER_FILE_TOOLS.copy()
@@ -1316,7 +1317,7 @@ async def manager(state: CodingCycleState):
             ]
 
             llm = get_openrouter_client(
-                exclude_reasoning=False,
+                exclude_reasoning=True,
                 reasoning_effort=settings.coding_cycle_config.manager_reasoning_effort,
             )
             llm = llm.with_structured_output(DAG_Schema, method='json_schema')
@@ -1343,7 +1344,7 @@ async def manager(state: CodingCycleState):
             ]
 
             llm = get_openrouter_client(
-                exclude_reasoning=False,
+                exclude_reasoning=True,
                 reasoning_effort=settings.coding_cycle_config.manager_reasoning_effort,
             )
             llm = llm.with_structured_output(ManagerDonePhaseTaskList, method='json_schema')
@@ -1435,13 +1436,13 @@ async def manager(state: CodingCycleState):
         # Coder's escalation report goes here (changes on each manager invocation)
         dynamic_content = f"Coder's escalation report:\n{state.coder_message_to_manager}\n\n"
         dynamic_content += run_stats
-        if final_directives:
-            dynamic_content += f"\nSystem Directive:\n{final_directives}"
-
         messages.append(HumanMessage(content=dynamic_content.strip()))
+        
+        if final_directives:
+            messages.append(SystemMessage(content=final_directives.strip()))
 
         llm = get_openrouter_client(
-            exclude_reasoning=False,
+            exclude_reasoning=True,
             reasoning_effort=settings.coding_cycle_config.manager_reasoning_effort,
         )
         tools = MANAGER_FILE_TOOLS.copy()
@@ -1542,7 +1543,7 @@ async def coder(state: CodingCycleState):
         )
 
     messages = [
-        SystemMessage(content=CODER_SYSTEM_PROMPT)
+        SystemMessage(content=CODER_SYSTEM_PROMPT + "\n" + CODING_CONVENTIONS)
     ]
 
     # Inject changelog — overrides task spec on any conflict
@@ -1556,7 +1557,8 @@ async def coder(state: CodingCycleState):
     # Only the task spec here; round-varying feedback goes after state.coder_messages
     messages.append(HumanMessage(
         content=f"Active task name:\n{state.current_task_name}\n"
-                f"Active task spec:\n{state.current_task_spec}"
+                f"Active task spec:\n{state.current_task_spec}\n"
+                f"DAG for your reference:\n{state.dag}\n"
         )
     )
 
@@ -1588,17 +1590,17 @@ async def coder(state: CodingCycleState):
         )
 
     dynamic_content += run_stats
-    if final_directives:
-        dynamic_content += "\nSystem Directive:\n" + "\n\n".join(final_directives)
-
     messages.append(HumanMessage(content=dynamic_content.strip()))
+    
+    if final_directives:
+        messages.append(SystemMessage(content="\n\n".join(final_directives)))
 
     # ----- setup the tools
     tools = CODER_TOOLS
     # NOTE: Do not define the tools here, define them in the registry.py file
 
     llm = get_openrouter_client(
-        exclude_reasoning=False,
+        exclude_reasoning=True,
         reasoning_effort=settings.coding_cycle_config.coder_reasoning_effort,
     )
 
@@ -1634,7 +1636,7 @@ async def coder(state: CodingCycleState):
 
         # Ask the LLM to summarize what went wrong, using the full coder context
         summarizer_llm = get_openrouter_client(
-            exclude_reasoning=False,
+            exclude_reasoning=True,
             reasoning_effort=settings.coding_cycle_config.coder_reasoning_effort,
         )
         summary_messages = [
@@ -1667,30 +1669,24 @@ async def coder(state: CodingCycleState):
         'coder_message_to_tester': coder_message_to_tester,
         'manager_response_to_coder': "",   # clear the manager's previous answer once coder has seen it
         'tester_fix_request': "" if coder_route else state.tester_fix_request,  # only reset when routing out of the coder
+        'tester_bonus_rounds': 0
     }
     
 
 async def tester(state: CodingCycleState):
     logger = logging.LoggerAdapter(base_logger, extra={"arxiv_id": state.paper_arxiv_id, "graph": "CodingCycle"})
+    tester_limit = settings.coding_cycle_config.tester_round_limit + state.tester_bonus_rounds # main limit + bonus if requested with tester_router(request_more_rounds=True)
     logger.info(f"[bold yellow]🤖 Tester Agent - Task: {state.current_task_name}({state.current_task_name}.md)[/]")
-    logger.info(f"Tester round {state.tester_round}/{settings.coding_cycle_config.tester_round_limit}.")
+    logger.info(f"Tester round {state.tester_round}/{tester_limit}.")
     logger.info(f"Coder-Tester cycle {state.coder_tester_round}/{settings.coding_cycle_config.coder_tester_round_limit}.")
 
-    is_final_tester_round = state.tester_round >= settings.coding_cycle_config.tester_round_limit
+    is_final_tester_round = state.tester_round >= tester_limit
     is_final_coder_tester_round = state.coder_tester_round >= settings.coding_cycle_config.coder_tester_round_limit
 
     # --- Constructing the messages (llm input)
-    tester_rounds_remaining = settings.coding_cycle_config.tester_round_limit - state.tester_round
+    tester_rounds_remaining = tester_limit - state.tester_round
     ct_remaining = settings.coding_cycle_config.coder_tester_round_limit - state.coder_tester_round
 
-    run_stats = (
-        f"<run_stats>\n"
-        f"Tester round: {state.tester_round}/{settings.coding_cycle_config.tester_round_limit}"
-        f" ({tester_rounds_remaining} remaining)\n"
-        f"Coder-Tester cycle: {state.coder_tester_round}/{settings.coding_cycle_config.coder_tester_round_limit}"
-        f" ({ct_remaining} remaining)\n"
-        f"</run_stats>\n"
-    )
 
     # Final-round directives
     final_directives: list[str] = []
@@ -1699,7 +1695,8 @@ async def tester(state: CodingCycleState):
             "This is your LAST tool-use round. You MUST call tester_router now:\n"
             "  • test_pass=True   — all requirements are met, task is complete.\n"
             "  • test_pass=False  — provide your final structured failure report.\n"
-            "Do not run more tests; call the router immediately with your verdict."
+            "  • request_more_rounds=True — if you strictly need more rounds to finish testing.\n"
+            "Do not run more tests; call the router immediately with your verdict or request for more rounds."
         )
     if is_final_coder_tester_round:
         final_directives.append(
@@ -1746,12 +1743,28 @@ async def tester(state: CodingCycleState):
             "## Coder's Note:\n\n"
             f"{state.coder_message_to_tester}\n\n"
         )
+    run_stats = (
+        "<run_stats>\n"
+        f"Tester round: {state.tester_round}/{tester_limit}"
+        f" ({tester_rounds_remaining} remaining)\n"
+        f"Coder-Tester cycle: {state.coder_tester_round}/{settings.coding_cycle_config.coder_tester_round_limit}"
+        f" ({ct_remaining} remaining)\n"
+        f"</run_stats>\n"
+    )
+
+    if state.tester_bonus_rounds > 0:
+        run_stats += (
+            "\n> [!WARNING] BONUS ROUNDS ACTIVE\n"
+            "> You are currently operating in your requested bonus rounds. "
+            "> You must finalize your decision (pass or fail) and run your tests ASAP. "
+            "> There are no further extensions available.\n"
+        )
 
     dynamic_content += run_stats
-    if final_directives:
-        dynamic_content += "\nSystem Directive:\n" + "\n\n".join(final_directives)
-
     messages.append(HumanMessage(content=dynamic_content.strip()))
+    
+    if final_directives:
+        messages.append(SystemMessage(content="\n\n".join(final_directives)))
 
     # ----- setup the tools
     tools = TESTER_TOOLS
@@ -1759,7 +1772,7 @@ async def tester(state: CodingCycleState):
 
     # ----- setup llm
     llm = get_openrouter_client(
-        exclude_reasoning=False,
+        exclude_reasoning=True,
         reasoning_effort=settings.coding_cycle_config.tester_reasoning_effort,
     )
     if is_final_tester_round:
@@ -1780,15 +1793,23 @@ async def tester(state: CodingCycleState):
     # ----- Parse tester_router tool call
     tester_fix_request = state.tester_fix_request
     test_passed = False
+    request_more_rounds = False
 
     for tc in response.tool_calls:
         if tc["name"] == "tester_router":
-            test_passed = tc["args"].get("test_pass", False)
-            if test_passed:
-                logger.info("✅ Tester - Test passed. Setting task_done=True for manager.")
+            # Checking for a request for more rounds.
+            request_more_rounds = tc['args'].get('request_more_rounds', False)
+            if request_more_rounds:
+                reason_for_more_rounds = tc['args'].get('reason_for_more_rounds') or ""
+                logger.info(f"⏳ Tester - Requesting more rounds, reason: {reason_for_more_rounds}")
+
             else:
-                tester_fix_request = tc["args"].get("tester_message_to_coder") or ""
-                logger.info("❌ Tester - Test failed. Reporting to coder.")
+                test_passed = tc["args"].get("test_pass", False)
+                if test_passed:
+                    logger.info("✅ Tester - Test passed. Setting task_done=True for manager.")
+                else:
+                    tester_fix_request = tc["args"].get("tester_message_to_coder") or ""
+                    logger.info("❌ Tester - Test failed. Reporting to coder.")
             
             # --- Log metrics for the tester node ---
             try:
@@ -1802,7 +1823,9 @@ async def tester(state: CodingCycleState):
                     "task_name": state.current_task_name,
                     "tester_round": state.tester_round,
                     "test_passed": test_passed,
-                    "fix_request": None if test_passed else tester_fix_request
+                    "fix_request": None if test_passed else tester_fix_request,
+                    "request_more_rounds": request_more_rounds,
+                    "reason_for_more_rounds": reason_for_more_rounds if request_more_rounds else None
                 }
                 with open(metrics_file, "a", encoding="utf-8") as f:
                     f.write(json.dumps(log_entry) + "\n")
@@ -1816,9 +1839,9 @@ async def tester(state: CodingCycleState):
         'tester_messages': [response],
         'coder_messages': Overwrite([]),  # clearing the coder messages. It is not done in its own state due to routing problems when the message history is cleared
         'tester_fix_request': "" if test_passed else tester_fix_request, # resetting the value if test is passes.
-        'coder_message_to_tester': "",  # clear the rebuttal channel once tester has seen it
         'coder_round': 0,
         'task_done': test_passed,  # the main task passed the test, going to the manager to pop next one
         'tester_round': state.tester_round + 1,
+        'tester_bonus_rounds': 0 if test_passed else (settings.coding_cycle_config.tester_bonus_rounds if request_more_rounds else state.tester_bonus_rounds),
         'coder_message_to_tester': '' if state.task_done else state.coder_message_to_tester, # resetting if task is done
     }

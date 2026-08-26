@@ -36,7 +36,7 @@ _ROOT_DIR = settings.coding_cycle_config.coding_workspace_dir
 _FILE_TOOL_NAMES = [
     'read_file', 'write_file', 'edit_file', 'multi_edit',
     'list_directory', 'delete_file', 'grep', 'run_code',
-    'tree',
+    'tree', 'run_python_snippet'
 ]
 
 # TODO: rag_search_tool is not needed for any of these, it can be removed, and added when the Validator node added in next versions.
@@ -52,7 +52,7 @@ MANAGER_TOOLS = MANAGER_FILE_TOOLS.copy() + [
 ]
 
 # ---- Coder FileKit toolkit
-coder_file_toolkit = FileToolkit(root_dir=_ROOT_DIR, max_grep_results=10, role="coder", denied_paths={"tasks/"})
+coder_file_toolkit = FileToolkit(root_dir=_ROOT_DIR, max_grep_results=10, role="coder", denied_paths={"tasks/", 'tests/'})
 _coder_file_tools = build_file_tools(toolkit=coder_file_toolkit, tool_list=_FILE_TOOL_NAMES)
 CODER_TOOLS = [*_coder_file_tools, add_sandbox_dependency, coder_router, web_search_tavily]
 

@@ -118,6 +118,7 @@ class CodingCycleState(BaseModel):
     # --- Rounds / Limits ---
     coder_round: int = 1 # how many times coder can call tools, run, analyze... . It is added to prevent infinite-loops of run and fix
     tester_round: int = 1
+    tester_bonus_rounds: int = 0 # additional rounds requested by the tester
     coder_tester_round: int = 0 # coder tester calls limit
 
     # Manager rounds

@@ -112,7 +112,7 @@ def test_multi_edit_atomic_failure_writes_nothing():
         fk.write_file("a.py", "x = 1\ny = 2\n")
         fk.read_file("a.py")
         try:
-            fk.multi_edit("a.py", [("x = 1", "x = 9"), ("z = 999", "z = 1")])
+            fk.multi_edit("a.py", {"x = 1": "x = 9", "z = 999": "z = 1"})
             assert False, "should have raised NoMatchError"
         except NoMatchError:
             pass
@@ -126,7 +126,7 @@ def test_multi_edit_success():
         fk = FileToolkit(root_dir=d)
         fk.write_file("a.py", "x = 1\ny = 2\n")
         fk.read_file("a.py")
-        fk.multi_edit("a.py", [("x = 1", "x = 9"), ("y = 2", "y = 8")])
+        fk.multi_edit("a.py", {"x = 1": "x = 9", "y = 2": "y = 8"})
         content = Path(d, "a.py").read_text()
         assert "x = 9" in content and "y = 8" in content
 
@@ -147,6 +147,15 @@ def test_delete_file():
         fk.write_file("a.py", "x = 1\n")
         fk.delete_file("a.py")
         assert not Path(d, "a.py").exists()
+
+def test_delete_multiple_files():
+    with tempfile.TemporaryDirectory() as d:
+        fk = FileToolkit(root_dir=d)
+        fk.write_file("a.py", "x = 1\n")
+        fk.write_file("b.py", "y = 2\n")
+        fk.delete_file(["a.py", "b.py"])
+        assert not Path(d, "a.py").exists()
+        assert not Path(d, "b.py").exists()
 
 
 def test_grep_finds_and_reports_line():

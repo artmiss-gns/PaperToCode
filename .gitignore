@@ -32,3 +32,6 @@ scripts/
 .sim_history.json
 checkpoints.sqlite
 BACKLOG.md
+checkpoints.sqlite-shm
+checkpoints.sqlite-wal
+tmp/

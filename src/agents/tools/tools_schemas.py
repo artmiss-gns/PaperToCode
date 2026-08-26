@@ -1,4 +1,4 @@
-from typing import Annotated, List, Union, Optional, Tuple
+from typing import Annotated, List, Union, Optional, Tuple, Dict
 from pydantic import BaseModel, Field
 from src.core.config import settings
 
@@ -23,11 +23,11 @@ class EditFileArgs(BaseModel):
     old_string: str = Field(..., description="Exact text to replace, including whitespace/indentation. Must be unique in the file.")
     new_string: str = Field(..., description="Replacement text, including whatever indentation the result should have.")
 
-
+# ! Potential bug: Dictionaries cannot have duplicate keys, so replacing identical snippets with different values will fail unless the LLM includes surrounding context to make the keys unique.
 class MultiEditArgs(BaseModel):
     path: str = Field(..., description="File path, relative to the workspace root. Must have been read_file'd already this session.")
-    edits: List[Tuple[str, str]] = Field(
-        ..., description="List of (old_string, new_string) pairs, applied in order, atomically (all or nothing)."
+    edits: Dict[str, str] = Field(
+        ..., description="Dictionary of edits where keys are the exact old strings to replace and values are the new replacement strings. Applied atomically. If you need to edit the exact same snippet in multiple places, include surrounding context in the key to ensure it is unique."
     )
 
 
@@ -41,7 +41,7 @@ class TreeArgs(BaseModel):
 
 
 class DeleteFileArgs(BaseModel):
-    path: str = Field(..., description="File path, relative to the workspace root.")
+    paths: Union[str, List[str]] = Field(..., description="File path(s) to delete, relative to the workspace root. Can be a single string or a list of strings.")
 
 
 class GrepArgs(BaseModel):

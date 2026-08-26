@@ -79,11 +79,12 @@ class CodingCycleConfig(BaseModel):
 
     # --- Round Limits
     coder_round_limit: int = 18
-    tester_round_limit: int = 8
+    tester_round_limit: int = 10
     manager_core_round_limit: int = 7
     manager_tier1_round_limit: int = 4
     manager_tier2_design_round_limit: int = 5
     manager_tier2_fix_round_limit: int = 4
+    tester_bonus_rounds: int = 3 # ! Currently hard coded, later on, it can be determined by the manager
 
 class AppSettings(BaseSettings):
     """
