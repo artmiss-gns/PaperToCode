@@ -1,0 +1,37 @@
+{
+    "scaled_dot_product_attention": [],
+    "multi_head_attention": [
+        "scaled_dot_product_attention"
+    ],
+    "positional_encoding": [],
+    "feed_forward_network": [],
+    "token_embedding": [],
+    "sublayer_connection": [],
+    "encoder_layer": [
+        "multi_head_attention",
+        "feed_forward_network",
+        "sublayer_connection"
+    ],
+    "decoder_layer": [
+        "multi_head_attention",
+        "feed_forward_network",
+        "sublayer_connection"
+    ],
+    "encoder_stack": [
+        "encoder_layer"
+    ],
+    "decoder_stack": [
+        "decoder_layer"
+    ],
+    "label_smoothing_loss": [],
+    "learning_rate_scheduler": [],
+    "transformer_model": [
+        "encoder_stack",
+        "decoder_stack",
+        "token_embedding",
+        "positional_encoding"
+    ],
+    "beam_search": [
+        "transformer_model"
+    ]
+}
