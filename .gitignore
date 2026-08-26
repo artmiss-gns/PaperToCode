@@ -28,10 +28,13 @@ ADR.md
 workspace_sandbox/
 test.ipynb
 
-scripts/
 .sim_history.json
 checkpoints.sqlite
 BACKLOG.md
 checkpoints.sqlite-shm
 checkpoints.sqlite-wal
 tmp/
+
+# Trace data
+scripts/trace_fetcher/fetched_traces/
+scripts/trace_viewer/*.txt
