@@ -10,8 +10,39 @@ import subprocess
 from pathlib import Path
 from typing import Optional
 import os
+import json
 
 base_logger = get_logger(__name__)
+
+# --- temp utils ----
+def get_plannerA_context_text_from_file():
+    '''Planner A context. Gaps not'''
+    with open('.saved_content/plannerA_context.md', 'r') as file:
+        context = file.read()
+    return context
+
+def get_base_context_text_from_file():
+    '''gaps filled'''
+    with open('.saved_content/base_context.md', 'r') as file:
+        context = file.read()
+    return context
+
+def get_base_formatted_design_json_from_file():
+    with open('.saved_content/formatted_design.json', 'r') as file:
+        context = file.read()
+    return context
+
+def get_design_dag_metadata_json_from_file():
+    with open('.saved_content/design_dag_metadata.json', 'r', encoding='utf-8') as file:
+        return json.load(file)
+
+def get_execution_waves_json_from_file():
+    with open('.saved_content/execution_waves.json', 'r', encoding='utf-8') as file:
+        return json.load(file)
+
+def get_task_details_json_from_file():
+    with open('.saved_content/task_details.json', 'r', encoding='utf-8') as file:
+        return json.load(file)
 
 def ingest_paper(paper_arxiv_id: str):
     """fetch and store a paper in the database"""

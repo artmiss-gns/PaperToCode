@@ -4,6 +4,7 @@ from typing import Annotated, Any, Optional, Literal
 from langgraph.graph.message import add_messages
 import operator
 
+# TODO: add a brief description of each field in each state. e.g. what each field represents, and etc.
 
 class PlannerAState(BaseModel):
     paper_arxiv_id: str
@@ -16,9 +17,16 @@ class PlannerAState(BaseModel):
 class PlannerBState(BaseModel):
     paper_arxiv_id: Annotated[str, lambda left, right: left if left else right] # the annotation is added to prevent collision when running subgraphs. It basically says keep whatever value you have.
     base_context: str
+    base_design: str = ""
     gap_list: list[str] = Field(default_factory=list)
     filled_gaps_list: Annotated[list[str], operator.add] = Field(default_factory=list)
-    base_design: str = ""
+    
+    # --- Planner B Outputs (Passed between subgraphs) ---
+    formatted_design: dict[str, Any] = Field(default_factory=dict) # The structured JSON output of the design (tasks, IO contract, assumptions)
+    design_dag_metadata: dict[str, list[str]] = Field(default_factory=dict) # Maps task names to their dependencies for topological sorting
+    execution_waves: list[list[str]] = Field(default_factory=list) # 2D array of tasks grouped by execution order (wave 0 runs first, etc.)
+    tasks_detailed_spec: Annotated[dict[str, str], lambda existing, new: {**existing, **new}] = Field(default_factory=dict) # Maps task names to their detailed Markdown specifications
+    tasks_names: list[str] = Field(default_factory=list) # A flat list of all task names extracted from the execution waves
 
 class PlannerBGapFillerWorkerState(BaseModel):
     '''This state is used to track the progress of a worker node fixing a gap'''
@@ -29,7 +37,7 @@ class PlannerBGapFillerWorkerState(BaseModel):
     tool_count: int = 0
     messages: Annotated[list[BaseMessage], add_messages] = Field(default_factory=list)
     filled_gaps_list: list[str] = Field(default_factory=list)
-    # since we switched to subgraph, both of the states should have this shared feild,
+    # since we switched to subgraph, both of the states should have this shared field,
     # so that the parent can merge results from multiple workers via reducer
 
 class PlannerBBaseDesignerState(BaseModel):
@@ -59,8 +67,7 @@ class PlannerBBaseDesignerState(BaseModel):
     tasks_detailed_spec: Annotated[dict[str, str], lambda existing, new: {**existing, **new}] = Field(default_factory=dict) # {'task_name': details}
     task_group_level: int = -1 # used for running dependent tasks parallel and in order based on DAG
 
-
-    # FIXME: this state is having fileds that are unrelated to it. They should be moeved to a separate State and subgraph
+    # FIXME: this state has fields that are unrelated to it. They should be moved to a separate State and subgraph
 
 class PlannerBTaskWriterState(BaseModel):
     paper_arxiv_id: str

@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>LangGraph Trace Viewer</title>
+    <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+
+    <header>
+        <h1>LangGraph Trace Viewer</h1>
+        <p class="subtitle">A premium visualization for high-level agent flows</p>
+    </header>
+
+    <main>
+        <div id="drop-zone">
+            <p>Drag and drop your <strong>my_trace_high_level.txt</strong> here</p>
+            <p style="font-size: 0.9rem; margin-bottom: 1.5rem; opacity: 0.6;">or</p>
+            <input type="file" id="file-input" accept=".txt">
+            <button class="upload-btn" onclick="document.getElementById('file-input').click()">Browse Files</button>
+        </div>
+
+        <div id="trace-ids-header"></div>
+        <div id="trace-container">
+            <!-- Nodes will be injected here -->
+        </div>
+    </main>
+
+    <script src="app.js"></script>
+</body>
+</html>

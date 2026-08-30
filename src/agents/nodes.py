@@ -85,6 +85,7 @@ from src.rag.vectore_store import PaperRetriever
 
 base_logger = get_logger(__name__)
 
+# TODO: fix the chat client for plannerA and plannerB, similar to the coder chat client.
 
 # -------------------------------- HybridToolNode --------------------------------
 
@@ -369,7 +370,6 @@ async def plannerB_gap_finder(state: PlannerBState):
         'gap_list': response.gap_list
     }
 
-
 async def plannerB_gap_filler_worker(state: PlannerBGapFillerWorkerState):
     '''This node is called in parallel, fixing one gap from the list'''
     logger = logging.LoggerAdapter(base_logger, extra={"arxiv_id": state.paper_arxiv_id, "graph": "plannerB"})
@@ -430,7 +430,6 @@ async def plannerB_gap_filler_worker(state: PlannerBGapFillerWorkerState):
         "filled_gaps_list": [f"Gap: {state.gap}\nSolution: {response.content}"] # This will update the Parrent node when reducer is called
     }
 
-
 async def plannerB_gap_filler_synthesizer(state: PlannerBState):
     logger = logging.LoggerAdapter(base_logger, extra={"arxiv_id": state.paper_arxiv_id, "graph": "plannerB"})
     logger.info("Planner B - Synthesizing gap filler worker outputs")
@@ -452,7 +451,6 @@ async def plannerB_gap_filler_synthesizer(state: PlannerBState):
 
 
 # -------- Designer
-
 async def plannerB_base_design(state: PlannerBBaseDesignerState):
     '''Design the base design.md for each individual task writer'''
     # FIXME: Upgrade Planner B prompt to infer implicit ML engineering realities.
@@ -525,7 +523,6 @@ async def plannerB_base_design(state: PlannerBBaseDesignerState):
         "eval_round_count": state.eval_round_count+1,
         "tool_call_count": 0 # Reset the tool call count for the next run
     }
-
 
 async def plannerB_base_design_eval(state: PlannerBBaseDesignerState):
     '''Evaluates the base design.'''
@@ -706,7 +703,6 @@ async def plannerB_base_design_format(state: PlannerBBaseDesignerState):
     }
 
 # -------- Detailed Task writer
-
 async def plannerB_task_writer(state: PlannerBTaskWriterState):
     '''Detailed Task Writer'''
     logger = logging.LoggerAdapter(base_logger, extra={"arxiv_id": state.paper_arxiv_id, "graph": "plannerB"})
@@ -731,20 +727,6 @@ async def plannerB_task_writer(state: PlannerBTaskWriterState):
             HumanMessage(content=human_message),
         ]
 
-    extra_body = {
-        "chat_template_kwargs": {
-            "thinking": True,
-            "enable_thinking": True,
-            "thinking_budget": settings.plannerB_config.task_writer_thinking_budget,
-        },
-
-        # Use OpenRouter's official, normalized parameters
-        "reasoning": {
-            "thinking_budget": settings.plannerB_config.task_writer_thinking_budget,
-            "exclude": False  # Keeps reasoning tokens visible so ChatDeepSeek can read them
-            }
-        }
-    # llm = get_deepseek_v4_flash(extra_body=extra_body, client='deepseek')
 
     # NOTE: z-ai/glm-5.2 and sonnet 5 performed best, for later full version we can use z-ai/glm-5.2, its much cheaper than sonnet
     llm = get_chatopenai_client(
@@ -770,7 +752,6 @@ async def plannerB_task_writer(state: PlannerBTaskWriterState):
 
 
 # -------- Detailed Task Eval
-
 async def plannerB_task_eval(state: PlannerBTaskEvalState):
     # For now, we just check in-task checks
     # TODO: Add corss-task check/eval
@@ -846,7 +827,6 @@ async def plannerB_task_eval(state: PlannerBTaskEvalState):
         "task_eval_round_count": task_eval_round_count
     }
 
-
 async def plannerB_task_eval_fixer(state: PlannerBTaskEvalState):
     """Fixes the fix stated by task eval node"""
     logger = logging.LoggerAdapter(base_logger, extra={"arxiv_id": state.paper_arxiv_id, "graph": "plannerB"})
@@ -886,7 +866,6 @@ async def plannerB_task_eval_fixer(state: PlannerBTaskEvalState):
     }
 
 # -------------------------------- Coding Loop --------------------------------
-
 async def manager(state: CodingCycleState):
     logger = logging.LoggerAdapter(base_logger, extra={"arxiv_id": state.paper_arxiv_id, "graph": "CodingCycle"})
     logger.info(f"[bold magenta]🤖 Manager Agent[/]")
@@ -1502,7 +1481,6 @@ async def manager(state: CodingCycleState):
         }
         # after this, it will route to the manager first condition, popping the new task
 
-
 async def coder(state: CodingCycleState):
     logger = logging.LoggerAdapter(base_logger, extra={"arxiv_id": state.paper_arxiv_id, "graph": "CodingCycle"})
     logger.info(f"[bold cyan]🤖 Coder Agent - Task: {state.current_task_name}({state.current_task_name}.md)[/]")
@@ -1672,7 +1650,6 @@ async def coder(state: CodingCycleState):
         'tester_bonus_rounds': 0
     }
     
-
 async def tester(state: CodingCycleState):
     logger = logging.LoggerAdapter(base_logger, extra={"arxiv_id": state.paper_arxiv_id, "graph": "CodingCycle"})
     tester_limit = settings.coding_cycle_config.tester_round_limit + state.tester_bonus_rounds # main limit + bonus if requested with tester_router(request_more_rounds=True)
