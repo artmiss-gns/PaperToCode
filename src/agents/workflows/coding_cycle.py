@@ -1,11 +1,11 @@
 import logging
 import httpx
 from langgraph.graph import END, START, StateGraph
-from langchain_core.runnables.config import RetryPolicy
+from langgraph.types import RetryPolicy
 from src.agents.state_schemas import CodingCycleState
 from src.agents.nodes import manager, coder, tester, HybridToolNode
-from src.agents.tools.tools import MANAGER_TOOLS, CODER_TOOLS, TESTER_TOOLS
-from src.agents.workflows.routers import manager_workflow_router, coder_workflow_router, tester_workflow_router
+from src.agents.tools.registry import MANAGER_TOOLS, CODER_TOOLS, TESTER_TOOLS
+from src.agents.workflows.routers import workflow_manager_router, workflow_coder_router, workflow_tester_router
 from src.core.logger import get_logger
 
 base_logger = get_logger(__name__)
@@ -14,6 +14,8 @@ def create_coding_cycle_workflow(paper_arxiv_id: str = None, draw_and_save_graph
     """Builds and compiles the Coding Cycle graph."""
     logger = logging.LoggerAdapter(base_logger, extra={"paper_arxiv_id": paper_arxiv_id, "workflow": "coding_cycle"})
     logger.info("🛠️ Building Coding Cycle workflow...")
+
+    graph_builder = StateGraph(CodingCycleState)
 
     retry_policy = RetryPolicy(
         initial_interval=2.0,
@@ -28,8 +30,6 @@ def create_coding_cycle_workflow(paper_arxiv_id: str = None, draw_and_save_graph
         # Note: it will ONLY retry on these specific network interruptions
     )
 
-    graph_builder = StateGraph(CodingCycleState)
-
     # add nodes
     graph_builder.add_node('manager', manager, retry_policy=retry_policy)
     graph_builder.add_node("coder", coder, retry_policy=retry_policy)
@@ -42,7 +42,7 @@ def create_coding_cycle_workflow(paper_arxiv_id: str = None, draw_and_save_graph
     graph_builder.add_edge(START, 'manager')
     graph_builder.add_conditional_edges(
         'manager',
-        manager_workflow_router,
+        workflow_manager_router,
         {
             'manager_tools': 'manager_tools',
             'manager': 'manager',
@@ -54,7 +54,7 @@ def create_coding_cycle_workflow(paper_arxiv_id: str = None, draw_and_save_graph
 
     graph_builder.add_conditional_edges(
         'coder',
-        coder_workflow_router,
+        workflow_coder_router,
         {
             'manager': 'manager',
             'tester': 'tester',
@@ -66,7 +66,7 @@ def create_coding_cycle_workflow(paper_arxiv_id: str = None, draw_and_save_graph
 
     graph_builder.add_conditional_edges(
         'tester',
-        tester_workflow_router,
+        workflow_tester_router,
         {
             'manager': 'manager',
             'coder': 'coder',

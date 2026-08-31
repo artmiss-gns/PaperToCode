@@ -503,8 +503,8 @@ async def plannerB_base_design(state: PlannerBBaseDesignerState):
     # llm = get_deepseek_v4_flash(extra_body=extra_body, client='deepseek')
 
     llm = get_chatopenai_client(
-        # model='deepseek/deepseek-v4-flash',
-        model='z-ai/glm-5.2',
+        model='~deepseek/deepseek-v4-flash-latest',
+        # model='z-ai/glm-5.2',
         reasoning_effort=settings.plannerB_config.designer_reasoning_effort,
         extra_body=extra_body,
     )
@@ -604,14 +604,14 @@ async def plannerB_base_design_eval(state: PlannerBBaseDesignerState):
     }
 
     # TODO: Upgrade to better models later.
-    llm = get_deepseek_v4_flash(extra_body=extra_body, client='openai')
 
-    # llm = get_chatopenai_client(
-    #     model='z-ai/glm-5.2',
-    #     # reasoning_budget=settings.plannerB_config.eval_thinking_budget,
-    #     reasoning_effort=settings.plannerB_config.eval_reasoning_effort,
-    #     extra_body=extra_body,
-    # )
+    llm = get_chatopenai_client(
+        # model='z-ai/glm-5.2',
+        model='~deepseek/deepseek-v4-flash-latest',
+        # reasoning_budget=settings.plannerB_config.eval_thinking_budget,
+        reasoning_effort=settings.plannerB_config.eval_reasoning_effort,
+        extra_body=extra_body,
+    )
 
     tools = [submit_verdict] if tools_exhausted else tools
     llm = llm.bind_tools(tools)
@@ -700,6 +700,7 @@ async def plannerB_base_design_format(state: PlannerBBaseDesignerState):
         "formatted_design": response.model_dump(),
         "design_dag_metadata": extracted_dag,
         "execution_waves": execution_waves,
+        "tasks_names": [task for wave in execution_waves for task in wave],
     }
 
 # -------- Detailed Task writer
@@ -730,7 +731,8 @@ async def plannerB_task_writer(state: PlannerBTaskWriterState):
 
     # NOTE: z-ai/glm-5.2 and sonnet 5 performed best, for later full version we can use z-ai/glm-5.2, its much cheaper than sonnet
     llm = get_chatopenai_client(
-        model='z-ai/glm-5.2',
+        model='~deepseek/deepseek-v4-flash-latest',
+        # model='z-ai/glm-5.2',
         # model='nvidia/nemotron-3-ultra-550b-a55b:free',
         # reasoning_budget=settings.plannerB_config.task_writer_thinking_budget,
         reasoning_effort=settings.plannerB_config.task_writer_reasoning_effort,
@@ -778,10 +780,10 @@ async def plannerB_task_eval(state: PlannerBTaskEvalState):
     messages.append(HumanMessage(content=final_directive.strip()))
 
     llm = get_chatopenai_client(
-        model="deepseek/deepseek-v4-flash",
+        model='~deepseek/deepseek-v4-flash-latest',
         # model='z-ai/glm-5.2',
         exclude_reasoning=True,
-        reasoning_budget=settings.plannerB_config.task_eval_reasoning_effort,
+        reasoning_effort=settings.plannerB_config.task_eval_reasoning_effort,
     )
 
     tools = [submit_verdict]
@@ -843,10 +845,10 @@ async def plannerB_task_eval_fixer(state: PlannerBTaskEvalState):
     ]
 
     llm = get_chatopenai_client(
-        model='deepseek/deepseek-v4-flash',
+        model='~deepseek/deepseek-v4-flash-latest',
         # model='z-ai/glm-5.2',
         exclude_reasoning=True,
-        reasoning_budget=settings.plannerB_config.task_eva_fix_reasoning_effort,
+        reasoning_effort=settings.plannerB_config.task_eva_fix_reasoning_effort,
     )
 
     response = await llm.ainvoke(

@@ -31,7 +31,7 @@ base_logger = get_logger(__name__)
 
 
 # ------ Gap Filler
-async def create_plannerB_gap_filler_workflow(paper_arxiv_id, draw_and_save_graph=False):
+def create_plannerB_gap_filler_workflow(paper_arxiv_id, draw_and_save_graph=False):
     """Builds and compiles the Planner B Gap Filler graph."""
     logger = logging.LoggerAdapter(base_logger, extra={"paper_arxiv_id": paper_arxiv_id, "workflow": "planner_b_gap_filler"})
     logger.info("🛠️ Building Planner B Gap Filler workflow...")

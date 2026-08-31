@@ -62,6 +62,7 @@ class PlannerBBaseDesignerState(BaseModel):
     formatted_design: dict[str, Any] = Field(default_factory=dict)
     design_dag_metadata: dict[str, list[str]] = Field(default_factory=dict)
     execution_waves: list[list[str]] = Field(default_factory=list)
+    tasks_names: list[str] = Field(default_factory=list)
 
     # Detailed Tasks list
     tasks_detailed_spec: Annotated[dict[str, str], lambda existing, new: {**existing, **new}] = Field(default_factory=dict) # {'task_name': details}
@@ -74,7 +75,7 @@ class PlannerBTaskWriterState(BaseModel):
     task: dict                  # full TaskSpec for THIS task
     shared_task_context: str    # paper_summary + shared_conventions + global_io_contract + assumptions, joined
     dependency_interfaces: str  # name, description, outputs
-    tasks_detailed_spec: list[str] = Field(default_factory=list) # output, filled by the node / SHOULD BE THE SAME NAME AS IT'S PARRENT NODE REDUCER FIELD
+    tasks_detailed_spec: dict = Field(default_factory=dict) # output, filled by the node / SHOULD BE THE SAME NAME AS IT'S PARRENT NODE REDUCER FIELD
 
 
 class PlannerBTaskEvalState(BaseModel):
