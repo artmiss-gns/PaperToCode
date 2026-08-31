@@ -194,7 +194,7 @@ def plannerA_context_generation(state: PlannerAState):
         SystemMessage(content=PLANNER_A_ANCHOR_IDENTIFIER_SYSTEM_MESSAGE),
         HumanMessage(content=user_message),
     ]
-    llm = get_deepseek_v4_flash()
+    llm = get_openrouter_client(model=settings.plannerA_config.model)
     llm = llm.with_structured_output(schema=FilterOutput)
     logger.info("Calling LLM for anchor context generation")
     response = llm.invoke(
@@ -231,7 +231,7 @@ def plannerA_context_generation(state: PlannerAState):
         SystemMessage(content=PLANNER_A_ENGINEERING_IDENTIFIER_SYSTEM_MESSAGE.format(anchor_context=anchor_context)),
         HumanMessage(content=user_message),
     ]
-    llm = get_deepseek_v4_flash()
+    llm = get_openrouter_client(model=settings.plannerA_config.model)
     llm = llm.with_structured_output(schema=FilterOutput)
     logger.info("Calling LLM for core context generation")
     response = llm.invoke(
@@ -273,7 +273,7 @@ def plannerA_local_gap_filling(state: PlannerAState):
         SystemMessage(content=PLANNER_A_LOCAL_GAP_FILLING_SYSTEM_MESSAGE.format(anchor_context=state.anchor_context, core_sections_context=state.core_sections_context)),
         HumanMessage(content="Analyze the provided contexts and generate the required search queries."),
     ]
-    llm = get_deepseek_v4_flash()
+    llm = get_openrouter_client(model=settings.plannerA_config.model)
     llm = llm.with_structured_output(schema=PlannerA_LocalGapFillingAgentOutput)
     logger.info("Calling LLM for gap filling")
     response = llm.invoke(
@@ -321,7 +321,7 @@ def plannerA_synthesizer(state:PlannerAState):
         }
     }
 
-    llm = get_deepseek_v4_flash(extra_body=llm_extra_body)
+    llm = get_openrouter_client(model=settings.plannerA_config.model, extra_model_kwargs=llm_extra_body)
     logger.info("Calling LLM for synthesis")
     response = llm.invoke(
         message,
@@ -348,11 +348,11 @@ async def plannerB_gap_finder(state: PlannerBState):
         HumanMessage(content=human_message)
     ]
 
-    # llm = get_deepseek_v4_flash()
+    # llm = get_openrouter_client(model=settings.plannerA_config.model)
 
     # ! for some reason the DeepSeekChat client has some problems with structured output
-    llm = get_chatopenai_client(
-        model="deepseek/deepseek-v4-flash",
+    llm = get_openrouter_client(
+        model=settings.plannerB_config.model,
         exclude_reasoning=True,
     )
     llm = llm.with_structured_output(schema=PlannerB_GlobalGapFillingOutput)
@@ -406,7 +406,7 @@ async def plannerB_gap_filler_worker(state: PlannerBGapFillerWorkerState):
 
     # Setting the tools
     tools = [web_search_tavily]
-    llm = get_deepseek_v4_flash()
+    llm = get_openrouter_client(model=settings.plannerA_config.model)
 
     if state.tool_count >= MAX_TOOL_CALLS:
         logger.debug("Max tries reached. Forcing final text synthesis.")
@@ -438,7 +438,7 @@ async def plannerB_gap_filler_synthesizer(state: PlannerBState):
         SystemMessage(content=PlannerB_GAP_FILLER_SYNTHESIZER_SYSTEM_MESSAGE),
         HumanMessage(content=f"Here is the list of gap filler worker outputs (Ruturn empty string if no gap is provided):\n\n{'\n'.join(state.filled_gaps_list)}"),
     ]
-    llm = get_deepseek_v4_flash()
+    llm = get_openrouter_client(model=settings.plannerA_config.model)
     response = await llm.ainvoke(
         message,
         config={
@@ -502,11 +502,11 @@ async def plannerB_base_design(state: PlannerBBaseDesignerState):
     # TODO: Upgrade to better models later.
     # llm = get_deepseek_v4_flash(extra_body=extra_body, client='deepseek')
 
-    llm = get_chatopenai_client(
-        model='~deepseek/deepseek-v4-flash-latest',
+    llm = get_openrouter_client(
+        model=settings.plannerB_config.model,
         # model='z-ai/glm-5.2',
         reasoning_effort=settings.plannerB_config.designer_reasoning_effort,
-        extra_body=extra_body,
+        extra_model_kwargs=extra_body,
     )
 
     response = await llm.ainvoke(
@@ -605,12 +605,12 @@ async def plannerB_base_design_eval(state: PlannerBBaseDesignerState):
 
     # TODO: Upgrade to better models later.
 
-    llm = get_chatopenai_client(
+    llm = get_openrouter_client(
         # model='z-ai/glm-5.2',
-        model='~deepseek/deepseek-v4-flash-latest',
+        model=settings.plannerB_config.model,
         # reasoning_budget=settings.plannerB_config.eval_thinking_budget,
         reasoning_effort=settings.plannerB_config.eval_reasoning_effort,
-        extra_body=extra_body,
+        extra_model_kwargs=extra_body,
     )
 
     tools = [submit_verdict] if tools_exhausted else tools
@@ -675,11 +675,16 @@ async def plannerB_base_design_format(state: PlannerBBaseDesignerState):
             "enable_thinking": False,
         }
     }
-    llm = get_deepseek_v4_flash(extra_body=extra_body, temperature=0.0, client='openai') # NOTE: temperature set to 0.0 to avoid randomness
+    llm = get_openrouter_client(
+        model=settings.plannerB_config.model,
+        temperature=0.0,
+        reasoning_effort="none",
+        extra_model_kwargs=extra_body
+    ) # temperature set to 0.0 to avoid randomness
     llm = llm.with_structured_output(schema=FormattedDesign, method="json_schema")
     # For DeepSeekChat client, method='function_calling' doesn't work. And overal, json_schema fits this task better
 
-    # llm = get_chatopenai_client(
+    # llm = get_openrouter_client(
     #     model='deepseek/deepseek-v4-flash',
     #     exclude_reasoning=True,
     #     temperature=0,
@@ -730,11 +735,9 @@ async def plannerB_task_writer(state: PlannerBTaskWriterState):
 
 
     # NOTE: z-ai/glm-5.2 and sonnet 5 performed best, for later full version we can use z-ai/glm-5.2, its much cheaper than sonnet
-    llm = get_chatopenai_client(
-        model='~deepseek/deepseek-v4-flash-latest',
+    llm = get_openrouter_client(
+        model=settings.plannerB_config.model,
         # model='z-ai/glm-5.2',
-        # model='nvidia/nemotron-3-ultra-550b-a55b:free',
-        # reasoning_budget=settings.plannerB_config.task_writer_thinking_budget,
         reasoning_effort=settings.plannerB_config.task_writer_reasoning_effort,
         exclude_reasoning=True,
     )
@@ -779,8 +782,8 @@ async def plannerB_task_eval(state: PlannerBTaskEvalState):
         final_directive += "This is the final review round. Do whatever important check left. If no check left and we are okay, call submit_verdict tool."
     messages.append(HumanMessage(content=final_directive.strip()))
 
-    llm = get_chatopenai_client(
-        model='~deepseek/deepseek-v4-flash-latest',
+    llm = get_openrouter_client(
+        model=settings.plannerB_config.model,
         # model='z-ai/glm-5.2',
         exclude_reasoning=True,
         reasoning_effort=settings.plannerB_config.task_eval_reasoning_effort,
@@ -844,8 +847,8 @@ async def plannerB_task_eval_fixer(state: PlannerBTaskEvalState):
         HumanMessage(content=f"Eval Fix Request:\n{state.task_eval}"),
     ]
 
-    llm = get_chatopenai_client(
-        model='~deepseek/deepseek-v4-flash-latest',
+    llm = get_openrouter_client(
+        model=settings.plannerB_config.model,
         # model='z-ai/glm-5.2',
         exclude_reasoning=True,
         reasoning_effort=settings.plannerB_config.task_eva_fix_reasoning_effort,
@@ -1021,7 +1024,8 @@ async def manager(state: CodingCycleState):
             messages.append(SystemMessage(content=final_directives.strip()))
 
         llm = get_openrouter_client(
-            exclude_reasoning=True,
+        model=settings.coding_cycle_config.model,
+        exclude_reasoning=True,
             reasoning_effort=settings.coding_cycle_config.manager_reasoning_effort,
         )
         tools = MANAGER_FILE_TOOLS.copy()
@@ -1129,7 +1133,8 @@ async def manager(state: CodingCycleState):
             messages.append(SystemMessage(content=final_directives.strip()))
 
         llm = get_openrouter_client(
-            exclude_reasoning=True,
+        model=settings.coding_cycle_config.model,
+        exclude_reasoning=True,
             reasoning_effort=settings.coding_cycle_config.manager_reasoning_effort,
         )
         tools = MANAGER_FILE_TOOLS.copy()
@@ -1236,7 +1241,8 @@ async def manager(state: CodingCycleState):
             messages.append(SystemMessage(content=final_directives.strip()))
 
         llm = get_openrouter_client(
-            exclude_reasoning=True,
+        model=settings.coding_cycle_config.model,
+        exclude_reasoning=True,
             reasoning_effort=settings.coding_cycle_config.manager_reasoning_effort,
         )
         tools = MANAGER_FILE_TOOLS.copy()
@@ -1298,7 +1304,8 @@ async def manager(state: CodingCycleState):
             ]
 
             llm = get_openrouter_client(
-                exclude_reasoning=True,
+        model=settings.coding_cycle_config.model,
+        exclude_reasoning=True,
                 reasoning_effort=settings.coding_cycle_config.manager_reasoning_effort,
             )
             llm = llm.with_structured_output(DAG_Schema, method='json_schema')
@@ -1325,7 +1332,8 @@ async def manager(state: CodingCycleState):
             ]
 
             llm = get_openrouter_client(
-                exclude_reasoning=True,
+        model=settings.coding_cycle_config.model,
+        exclude_reasoning=True,
                 reasoning_effort=settings.coding_cycle_config.manager_reasoning_effort,
             )
             llm = llm.with_structured_output(ManagerDonePhaseTaskList, method='json_schema')
@@ -1423,7 +1431,8 @@ async def manager(state: CodingCycleState):
             messages.append(SystemMessage(content=final_directives.strip()))
 
         llm = get_openrouter_client(
-            exclude_reasoning=True,
+        model=settings.coding_cycle_config.model,
+        exclude_reasoning=True,
             reasoning_effort=settings.coding_cycle_config.manager_reasoning_effort,
         )
         tools = MANAGER_FILE_TOOLS.copy()
@@ -1580,6 +1589,7 @@ async def coder(state: CodingCycleState):
     # NOTE: Do not define the tools here, define them in the registry.py file
 
     llm = get_openrouter_client(
+        model=settings.coding_cycle_config.model,
         exclude_reasoning=True,
         reasoning_effort=settings.coding_cycle_config.coder_reasoning_effort,
     )
@@ -1616,7 +1626,8 @@ async def coder(state: CodingCycleState):
 
         # Ask the LLM to summarize what went wrong, using the full coder context
         summarizer_llm = get_openrouter_client(
-            exclude_reasoning=True,
+        model=settings.coding_cycle_config.model,
+        exclude_reasoning=True,
             reasoning_effort=settings.coding_cycle_config.coder_reasoning_effort,
         )
         summary_messages = [
@@ -1751,6 +1762,7 @@ async def tester(state: CodingCycleState):
 
     # ----- setup llm
     llm = get_openrouter_client(
+        model=settings.coding_cycle_config.model,
         exclude_reasoning=True,
         reasoning_effort=settings.coding_cycle_config.tester_reasoning_effort,
     )

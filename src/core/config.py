@@ -45,7 +45,12 @@ class RAGConfig(BaseModel):
     rrf_sparse_weight: float = 0.4
 
 
+class PlannerAConfig(BaseModel):
+    model: str = "~deepseek/deepseek-v4-flash-latest"
+
+
 class PlannerBConfig(BaseModel):
+    model: str = "~deepseek/deepseek-v4-flash-latest"
     max_eval_rounds: int = 4
     max_tool_calls_per_round: int = 3
     designer_thinking_budget_initial: int = 15000
@@ -54,7 +59,7 @@ class PlannerBConfig(BaseModel):
     task_writer_thinking_budget: int = 12000
 
     designer_reasoning_effort: str = "high" # the first run was in "max", so if performance dropped, make it "max"
-    eval_reasoning_effort: str = "max"
+    eval_reasoning_effort: str = "high"
     task_writer_reasoning_effort: str = "high"
 
     # task eval
@@ -64,7 +69,7 @@ class PlannerBConfig(BaseModel):
 
 
 class CodingCycleConfig(BaseModel):
-    
+    model: str = "~deepseek/deepseek-v4-flash-latest"
     coding_workspace_dir: Path = PROJECT_ROOT / "workspace_sandbox"
     sandbox_requirements_path: Path = PROJECT_ROOT / "sandbox-requirements.txt"
     sandbox_build_dir: Path = PROJECT_ROOT # repo root, where sandbox.Dockerfile lives
@@ -105,6 +110,7 @@ class AppSettings(BaseSettings):
     # Sub-configs
     db: QdrantConfig = QdrantConfig()
     rag_config: RAGConfig = RAGConfig()
+    plannerA_config: PlannerAConfig = PlannerAConfig()
     plannerB_config: PlannerBConfig = PlannerBConfig()
 
     # Tells Pydantic to look for a .env file in the root directory
